@@ -50,6 +50,12 @@ impl PendingTerminalAction {
     }
 }
 
+#[derive(Default)]
+struct PendingActions {
+    scripts: HashMap<String, PendingScriptOutputAction>,
+    terminal: Option<(String, PendingTerminalAction)>,
+}
+
 pub struct LauncherState {
     applications: RwLock<Vec<CatalogEntry>>,
     application_paths: RwLock<HashMap<String, PathBuf>>,
@@ -60,12 +66,9 @@ pub struct LauncherState {
     search_generation: AtomicU64,
     action_generation: AtomicU64,
     action_epoch: AtomicU64,
-    action_gate: Mutex<()>,
-    pending_script_output_actions: Mutex<HashMap<String, PendingScriptOutputAction>>,
-    pending_terminal_actions: Mutex<HashMap<String, PendingTerminalAction>>,
+    pending: Mutex<PendingActions>,
     keep_visible_on_blur: AtomicBool,
     close_on_blur: AtomicBool,
-    keep_last_input: AtomicBool,
 }
 
 impl LauncherState {
@@ -94,12 +97,9 @@ impl LauncherState {
             search_generation: AtomicU64::new(0),
             action_generation: AtomicU64::new(0),
             action_epoch: AtomicU64::new(0),
-            action_gate: Mutex::new(()),
-            pending_script_output_actions: Mutex::new(HashMap::new()),
-            pending_terminal_actions: Mutex::new(HashMap::new()),
+            pending: Mutex::default(),
             keep_visible_on_blur: AtomicBool::new(false),
             close_on_blur: AtomicBool::new(true),
-            keep_last_input: AtomicBool::new(false),
         }
     }
 
@@ -196,24 +196,33 @@ impl LauncherState {
     }
 
     fn begin_search(&self, generation: u64) -> u64 {
-        let Ok(_gate) = self.action_gate.lock() else {
+        let Ok(mut pending) = self.pending.lock() else {
             return self.action_epoch.load(Ordering::SeqCst);
         };
         if generation > self.search_generation.load(Ordering::SeqCst) {
             self.search_generation.store(generation, Ordering::SeqCst);
-            self.invalidate_actions_locked();
+            self.invalidate_actions_locked(&mut pending);
         }
         self.action_epoch.load(Ordering::SeqCst)
     }
 
-    fn begin_action(&self, expected_epoch: u64) -> Result<u64, String> {
-        let _gate = self
-            .action_gate
+    // Epoch checks, token consumption and invalidation share one lock.
+    fn actions(
+        &self,
+        expected_epoch: u64,
+    ) -> Result<std::sync::MutexGuard<'_, PendingActions>, String> {
+        let pending = self
+            .pending
             .lock()
-            .map_err(|_| "脚本执行锁暂时不可用".to_string())?;
-        if self.action_epoch.load(Ordering::SeqCst) != expected_epoch {
-            return Err("查询已取消，未启动脚本".into());
+            .map_err(|_| "操作授权锁暂时不可用".to_string())?;
+        if self.action_epoch() != expected_epoch {
+            return Err("结果已失效，请重新搜索".into());
         }
+        Ok(pending)
+    }
+
+    fn begin_action(&self, expected_epoch: u64) -> Result<u64, String> {
+        let _guard = self.actions(expected_epoch)?;
         Ok(self.action_generation.fetch_add(1, Ordering::SeqCst) + 1)
     }
 
@@ -223,24 +232,14 @@ impl LauncherState {
         command_id: String,
         shell_command: String,
     ) -> Result<String, String> {
-        let _gate = self
-            .action_gate
-            .lock()
-            .map_err(|_| "操作授权锁暂时不可用".to_string())?;
-        if self.action_epoch.load(Ordering::SeqCst) != expected_epoch {
-            return Err("结果已失效，请重新运行脚本".into());
-        }
         let action_id = uuid::Uuid::new_v4().to_string();
-        self.pending_script_output_actions
-            .lock()
-            .map_err(|_| "脚本返回值授权暂时不可用".to_string())?
-            .insert(
-                action_id.clone(),
-                PendingScriptOutputAction {
-                    command_id,
-                    shell_command,
-                },
-            );
+        self.actions(expected_epoch)?.scripts.insert(
+            action_id.clone(),
+            PendingScriptOutputAction {
+                command_id,
+                shell_command,
+            },
+        );
         Ok(action_id)
     }
 
@@ -249,17 +248,9 @@ impl LauncherState {
         expected_epoch: u64,
         action_id: &str,
     ) -> Result<(u64, PendingScriptOutputAction), String> {
-        let _gate = self
-            .action_gate
-            .lock()
-            .map_err(|_| "操作授权锁暂时不可用".to_string())?;
-        if self.action_epoch.load(Ordering::SeqCst) != expected_epoch {
-            return Err("结果已失效，请重新运行脚本".into());
-        }
-        let pending = self
-            .pending_script_output_actions
-            .lock()
-            .map_err(|_| "脚本返回值授权暂时不可用".to_string())?
+        let mut actions = self.actions(expected_epoch)?;
+        let pending = actions
+            .scripts
             .remove(action_id)
             .ok_or_else(|| "脚本返回值已经执行或失效，请重新运行脚本".to_string())?;
         let generation = self.action_generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -272,29 +263,14 @@ impl LauncherState {
         terminal_config: TerminalCommandConfig,
         command_text: String,
     ) -> Result<String, String> {
-        let _gate = self
-            .action_gate
-            .lock()
-            .map_err(|_| "操作授权锁暂时不可用".to_string())?;
-        if self.action_epoch.load(Ordering::SeqCst) != expected_epoch {
-            return Err("终端命令结果已失效，请重新输入".into());
-        }
         let action_id = uuid::Uuid::new_v4().to_string();
-        let mut actions = self
-            .pending_terminal_actions
-            .lock()
-            .map_err(|_| "终端命令授权暂时不可用".to_string())?;
-        // A `>` query produces one result. Repeated refreshes in the same
-        // search generation replace its token instead of accumulating stale
-        // executable strings.
-        actions.clear();
-        actions.insert(
+        self.actions(expected_epoch)?.terminal = Some((
             action_id.clone(),
             PendingTerminalAction {
                 command_text,
                 terminal_config,
             },
-        );
+        ));
         Ok(action_id)
     }
 
@@ -303,43 +279,17 @@ impl LauncherState {
         expected_epoch: u64,
         action_id: &str,
     ) -> Result<PendingTerminalAction, String> {
-        let _gate = self
-            .action_gate
-            .lock()
-            .map_err(|_| "操作授权锁暂时不可用".to_string())?;
-        if self.action_epoch.load(Ordering::SeqCst) != expected_epoch {
-            return Err("终端命令结果已失效，请重新输入".into());
-        }
-        self.pending_terminal_actions
-            .lock()
-            .map_err(|_| "终端命令授权暂时不可用".to_string())?
-            .remove(action_id)
+        self.actions(expected_epoch)?
+            .terminal
+            .take_if(|(id, _)| id == action_id)
+            .map(|(_, action)| action)
             .ok_or_else(|| "终端命令已经执行或失效，请重新输入".to_string())
     }
 
-    fn ensure_action_epoch(&self, expected_epoch: u64) -> Result<(), String> {
-        let _gate = self
-            .action_gate
-            .lock()
-            .map_err(|_| "操作授权锁暂时不可用".to_string())?;
-        if self.action_epoch.load(Ordering::SeqCst) != expected_epoch {
-            return Err("结果已失效，请重新搜索".into());
-        }
-        Ok(())
-    }
-
-    fn cancel_actions(&self) {
+    fn invalidate_actions_locked(&self, pending: &mut PendingActions) {
         self.action_generation.fetch_add(1, Ordering::SeqCst);
-    }
-
-    fn invalidate_actions_locked(&self) {
-        self.cancel_actions();
-        if let Ok(mut actions) = self.pending_script_output_actions.lock() {
-            actions.clear();
-        }
-        if let Ok(mut actions) = self.pending_terminal_actions.lock() {
-            actions.clear();
-        }
+        pending.scripts.clear();
+        pending.terminal = None;
         self.action_epoch.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -348,13 +298,7 @@ impl LauncherState {
     }
 
     fn cancel_search_and_actions(&self, generation: u64) -> u64 {
-        if let Ok(_gate) = self.action_gate.lock() {
-            if generation > self.search_generation.load(Ordering::SeqCst) {
-                self.search_generation.store(generation, Ordering::SeqCst);
-                self.invalidate_actions_locked();
-            }
-        }
-        self.action_epoch.load(Ordering::SeqCst)
+        self.begin_search(generation)
     }
 
     fn action_epoch(&self) -> u64 {
@@ -362,11 +306,11 @@ impl LauncherState {
     }
 
     pub fn invalidate_provider_results(&self) {
-        if let Ok(_gate) = self.action_gate.lock() {
+        if let Ok(mut pending) = self.pending.lock() {
             let generation = self.search_generation.load(Ordering::SeqCst);
             self.search_generation
                 .store(generation.saturating_add(1), Ordering::SeqCst);
-            self.invalidate_actions_locked();
+            self.invalidate_actions_locked(&mut pending);
         }
     }
 
@@ -383,10 +327,8 @@ impl LauncherState {
         self.close_on_blur.load(Ordering::SeqCst)
     }
 
-    pub fn update_preferences(&self, close_on_blur: bool, keep_last_input: bool) {
-        self.close_on_blur.store(close_on_blur, Ordering::SeqCst);
-        self.keep_last_input
-            .store(keep_last_input, Ordering::SeqCst);
+    pub fn set_close_on_blur(&self, enabled: bool) {
+        self.close_on_blur.store(enabled, Ordering::SeqCst);
     }
 }
 
@@ -404,8 +346,8 @@ pub async fn search_launcher(
     generation: u64,
 ) -> Result<SearchResponse, String> {
     let state = state.inner().clone();
-    let config = config.snapshot();
     let action_epoch = state.begin_search(generation);
+    let config = config.snapshot();
     tauri::async_runtime::spawn_blocking(move || {
         search_launcher_blocking(app, state, config, query, generation, action_epoch)
     })
@@ -416,7 +358,7 @@ pub async fn search_launcher(
 fn search_launcher_blocking(
     app: AppHandle,
     state: Arc<LauncherState>,
-    config: AppConfig,
+    config: Arc<AppConfig>,
     query: String,
     generation: u64,
     action_epoch: u64,
@@ -433,23 +375,29 @@ fn search_launcher_blocking(
         format!("已索引 {} 个文件", state.file_count())
     };
 
-    let mut results = if query.is_empty() {
+    let mut uses_app_catalog = query.is_empty();
+    let cancelled = || state.search_is_cancelled(generation);
+    let app_results = |score| {
         state
             .applications
             .read()
             .map(|apps| {
                 catalog_results(
                     &apps,
-                    "",
+                    &query,
                     ResultKind::App,
                     "应用",
                     max_results,
-                    500,
+                    score,
                     true,
-                    || state.search_is_cancelled(generation),
+                    cancelled,
                 )
             })
             .unwrap_or_default()
+    };
+
+    let mut results = if query.is_empty() {
+        app_results(500)
     } else if is_settings_query(&query) {
         provider = i18n::SETTINGS_PROVIDER.into();
         provider_detail = i18n::SETTINGS_PROVIDER_DETAIL.into();
@@ -649,22 +597,8 @@ fn search_launcher_blocking(
             }
         }
     } else {
-        let mut combined = state
-            .applications
-            .read()
-            .map(|apps| {
-                catalog_results(
-                    &apps,
-                    &query,
-                    ResultKind::App,
-                    "应用",
-                    max_results,
-                    800,
-                    true,
-                    || state.search_is_cancelled(generation),
-                )
-            })
-            .unwrap_or_default();
+        uses_app_catalog = true;
+        let mut combined = app_results(800);
         if let Ok(files) = state.files.read() {
             combined.extend(catalog_results(
                 &files,
@@ -677,13 +611,6 @@ fn search_launcher_blocking(
                 || state.search_is_cancelled(generation),
             ));
         }
-        combined.sort_by(|left, right| {
-            right
-                .score
-                .cmp(&left.score)
-                .then(left.title.cmp(&right.title))
-        });
-        combined.truncate(max_results);
         combined
     };
 
@@ -694,14 +621,16 @@ fn search_launcher_blocking(
             .then(left.title.cmp(&right.title))
     });
 
+    results.truncate(max_results);
     SearchResponse {
         query,
+        uses_app_catalog,
         provider,
         provider_detail,
         hotkey_status: state.hotkey_status(),
         indexing: state.indexing.load(Ordering::SeqCst),
         indexed_file_count: state.file_count(),
-        action_epoch: state.action_epoch(),
+        action_epoch,
         results,
     }
 }
@@ -709,6 +638,7 @@ fn search_launcher_blocking(
 fn cancelled_response(state: &LauncherState, query: String) -> SearchResponse {
     SearchResponse {
         query,
+        uses_app_catalog: false,
         provider: "搜索已取消".into(),
         provider_detail: "正在处理更新的查询".into(),
         hotkey_status: state.hotkey_status(),
@@ -739,9 +669,27 @@ pub async fn activate_result(
     );
     state.keep_visible_on_next_blur(keep_open && may_move_focus);
 
-    let result = match action {
+    // Keep early returns inside the action so failures always clear the
+    // one-shot Shift+Enter focus preference.
+    let result = perform_action(app, &state, &config, action, action_epoch).await;
+    if result.is_err() {
+        state.keep_visible_on_next_blur(false);
+    }
+    result
+}
+
+async fn perform_action(
+    app: AppHandle,
+    state: &Arc<LauncherState>,
+    config: &ConfigState,
+    action: ResultAction,
+    action_epoch: u64,
+) -> Result<Option<SearchResult>, String> {
+    if state.action_epoch() != action_epoch {
+        return Err("结果已失效，请重新搜索".into());
+    }
+    match action {
         ResultAction::OpenPath { path } => {
-            state.ensure_action_epoch(action_epoch)?;
             let path = std::path::PathBuf::from(path);
             if !path.exists() {
                 return Err("目标已不存在".into());
@@ -751,7 +699,6 @@ pub async fn activate_result(
                 .map_err(|error| error.to_string())
         }
         ResultAction::LaunchApplication { result_id } => {
-            state.ensure_action_epoch(action_epoch)?;
             let Some(app_user_model_id) = state.windows_application_id_for_result_id(&result_id)
             else {
                 return Err("Windows 应用已不在当前目录中".into());
@@ -772,7 +719,6 @@ pub async fn activate_result(
             }
         }
         ResultAction::OpenUrl { url } => {
-            state.ensure_action_epoch(action_epoch)?;
             let parsed = tauri::Url::parse(&url).map_err(|error| error.to_string())?;
             if !matches!(parsed.scheme(), "http" | "https") {
                 return Err("只允许打开 HTTP/HTTPS 地址".into());
@@ -785,12 +731,13 @@ pub async fn activate_result(
             let Some(command) = config
                 .snapshot()
                 .script_commands
-                .into_iter()
+                .iter()
                 .find(|command| command.id == command_id && command.enabled)
+                .cloned()
             else {
                 return Err("脚本命令已被删除或禁用".into());
             };
-            let script_state = state.inner().clone();
+            let script_state = state.clone();
             let generation = script_state.begin_action(action_epoch)?;
             let script_app = app.clone();
             let output = tauri::async_runtime::spawn_blocking(move || {
@@ -815,16 +762,17 @@ pub async fn activate_result(
             let Some(command) = config
                 .snapshot()
                 .script_commands
-                .into_iter()
+                .iter()
                 .find(|command| {
                     command.id == pending.command_id
                         && command.enabled
                         && command.result_action == ScriptResultAction::ExecuteShell
                 })
+                .cloned()
             else {
                 return Err("脚本命令已被删除、禁用或不再允许执行返回值".into());
             };
-            let shell_state = state.inner().clone();
+            let shell_state = state.clone();
             let shell_app = app.clone();
             tauri::async_runtime::spawn_blocking(move || {
                 scripts::run_result_shell(&shell_app, &command, &pending.shell_command, || {
@@ -837,7 +785,7 @@ pub async fn activate_result(
         }
         ResultAction::RunTerminalCommand { action_id } => {
             let pending = state.take_terminal_action(action_epoch, &action_id)?;
-            let terminal_config = config.snapshot().launcher.terminal;
+            let terminal_config = config.snapshot().launcher.terminal.clone();
             let command_text = pending.into_command(&terminal_config)?;
             if !terminal_config.enabled {
                 return Err("内置终端命令已被关闭".into());
@@ -850,16 +798,9 @@ pub async fn activate_result(
             .map_err(|error| format!("终端启动任务异常结束：{error}"))??;
             Ok(None)
         }
-        ResultAction::OpenSettings => {
-            state.ensure_action_epoch(action_epoch)?;
-            open_settings(app).map(|_| None)
-        }
+        ResultAction::OpenSettings => open_settings(app).map(|_| None),
         ResultAction::CopyText { .. } | ResultAction::None => Ok(None),
-    };
-    if result.is_err() {
-        state.keep_visible_on_next_blur(false);
     }
-    result
 }
 
 #[tauri::command]
@@ -989,36 +930,19 @@ fn configured_launcher_size(config: &AppConfig, compact: bool) -> LogicalSize<f6
 }
 
 fn compact_launcher_height(config: &AppConfig) -> f64 {
-    let (font_size, search_border_width, window_border_width, vertical_space) = config
-        .launcher_theme
-        .active_custom_theme()
-        .map(|theme| {
-            (
-                f64::from(theme.search_font_size_px),
-                if theme.search_border_style == "none" {
-                    0.0
-                } else {
-                    f64::from(theme.search_border_width_px)
-                },
-                f64::from(theme.window_border_width_px),
-                f64::from(theme.search_vertical_space_px),
-            )
-        })
-        .unwrap_or((
-            20.0,
-            if config.launcher_theme.theme == "black" {
-                0.0
-            } else {
-                1.0
-            },
-            1.0,
-            9.0,
-        ));
+    let Some(theme) = config.launcher_theme.active_custom_theme() else {
+        // All built-ins fit the same 74 px compact frame, including Simple Black.
+        return LAUNCHER_COMPACT_HEIGHT;
+    };
     compact_height_for_search(
-        font_size,
-        search_border_width,
-        window_border_width,
-        vertical_space,
+        theme.search_font_size_px.into(),
+        if theme.search_border_style == "none" {
+            0.0
+        } else {
+            theme.search_border_width_px.into()
+        },
+        theme.window_border_width_px.into(),
+        theme.search_vertical_space_px.into(),
     )
 }
 

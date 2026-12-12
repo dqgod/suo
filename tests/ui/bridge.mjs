@@ -34,7 +34,7 @@ export function settingsSkin(id, name) {
 
 export function fixtureConfig(overrides = {}) {
   const config = {
-    version: 20, saveSettingsManually: true, settingsIconStyle: "transparentColor",
+    version: 21, saveSettingsManually: true, settingsIconStyle: "transparentColor",
     launcher: {
       globalHotkey: "alt+Space", startAtLogin: false, closeOnBlur: true, keepLastInput: false,
       compactWhenEmpty: false, showDockIcon: true, emptyQueryDebounceMs: 0, nonEmptyQueryDebounceMs: 50,
@@ -55,7 +55,7 @@ export function fixtureConfig(overrides = {}) {
       iconDataUrl: "", inputHint: "", aliases: [], enabled: true, urlTemplate: "https://example.com/?q={query}",
     }],
     launcherTheme: { theme: "midnight", accentColor: "#8a78ff", customThemes: [launcherSkin("launcher-test", "Test Launcher")] },
-    settingsTheme: { theme: "forest", accentColor: "#236749", customThemes: [settingsSkin("settings-test", "Test Settings")] },
+    settingsTheme: { theme: "forest", accentColor: "#5553d9", customThemes: [settingsSkin("settings-test", "Test Settings")] },
   };
   return { ...config, ...overrides };
 }
@@ -92,7 +92,7 @@ export async function installMockBridge(page, options = {}) {
     }
     window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener };
     window.__suoMock = {
-      calls, saves, get config() { return clone(current); }, failNextSave: false,
+      calls, saves, altSpaceAvailable: true, get config() { return clone(current); }, failNextSave: false,
       emit(event, payload = null) {
         for (const [id, entry] of listeners) {
           if (entry.event === event) callbacks.get(entry.handler)?.({ event, payload, id, windowLabel });
@@ -111,21 +111,26 @@ export async function installMockBridge(page, options = {}) {
         }
         if (command === "plugin:event|unlisten") return unregisterListener(args.event, args.eventId);
         if (command === "get_app_config") return view();
-        if (command === "get_index_status") return { indexing: false, indexedFileCount: 0 };
+        if (command === "get_index_status") return { indexing: false, indexedFileCount: 42 };
+        if (command === "rebuild_file_index") return { indexing: true, indexedFileCount: 0 };
         if (command === "cancel_search") return { actionEpoch: args.generation };
         if (command === "set_launcher_compact" || command === "hide_launcher") return undefined;
         if (command === "get_app_icon") return null;
         if (command === "search_launcher") return {
-          query: args.query, provider: "本地搜索", providerDetail: "应用与文件", hotkeyStatus: "Alt + Space 已就绪",
+          query: args.query, usesAppCatalog: !args.query, provider: "本地搜索", providerDetail: "应用与文件", hotkeyStatus: "Alt + Space 已就绪",
           indexing: false, indexedFileCount: 0, actionEpoch: args.generation,
           results: args.query ? clone(searchResults) : [],
         };
+        if (command === "activate_result") return window.__suoMock.activation;
         if (command === "validate_app_config") return undefined;
+        if (command === "set_hotkey_recording") return window.__suoMock.altSpaceAvailable;
+        if (command === "validate_settings_image") return undefined;
         if (command === "save_app_config") {
+          await window.__suoMock.pauseSave;
           if (window.__suoMock.failNextSave) { window.__suoMock.failNextSave = false; throw new Error("Mock save failed"); }
           current = clone(args.config); saves.push(clone(current)); return view();
         }
-        if (command === "hide_settings" || command === "set_hotkey_recording" || command === "rebuild_file_index") return undefined;
+        if (command === "hide_settings") return undefined;
         throw new Error(`Unexpected Tauri command: ${command}`);
       },
     };

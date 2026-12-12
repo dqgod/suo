@@ -1,8 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import HotkeyRecorder from "./HotkeyRecorder";
 import SettingsDialog from "./SettingsDialog";
 import { settingsRedesign as ui } from "./i18n/settings-redesign";
 import {
@@ -11,6 +11,7 @@ import {
   AppConfigView,
   applySettingsAppearance,
   loadAppConfig,
+  readDataUrl,
   resolveLauncherTheme,
   resolveSettingsTheme,
   ScriptCommandConfig,
@@ -40,31 +41,12 @@ function validateVisibleFields(form: HTMLFormElement | null) {
 type Section = "general" | "search" | "configuration" | "appearance";
 type ConfigurationCategory = "builtins" | "scripts" | "web" | "services";
 
+type Editor<K extends string, V> = { kind: K; id: string; original: V | null; value: V };
 type EditorState =
-  | {
-      kind: "terminal";
-      id: "terminal";
-      original: TerminalCommandConfig;
-      value: TerminalCommandConfig;
-    }
-  | {
-      kind: "script";
-      id: string;
-      original: ScriptCommandConfig | null;
-      value: ScriptCommandConfig;
-    }
-  | {
-      kind: "web";
-      id: string;
-      original: WebSearchConfig | null;
-      value: WebSearchConfig;
-    }
-  | {
-      kind: "translation";
-      id: "translation";
-      original: TranslationConfig;
-      value: TranslationConfig;
-    };
+  | Editor<"terminal", TerminalCommandConfig>
+  | Editor<"script", ScriptCommandConfig>
+  | Editor<"web", WebSearchConfig>
+  | Editor<"translation", TranslationConfig>;
 
 type PendingRemoval = {
   kind: "script" | "web";
@@ -100,130 +82,49 @@ const translationProviderLabels: Record<TranslationProvider, string> = {
   youdao: t.youdaoProvider,
 };
 
-const maximumQueryDebounceMs = 60_000;
-const launcherWidthBounds = { minimum: 560, maximum: 1_200 } as const;
-const launcherHeightBounds = { minimum: 320, maximum: 720 } as const;
-const launcherHorizontalOffsetBounds = { minimum: -400, maximum: 400 } as const;
-const launcherVerticalOffsetBounds = { minimum: -240, maximum: 240 } as const;
-const shortcutModifierCodes = new Set([
-  "AltLeft", "AltRight", "ControlLeft", "ControlRight", "MetaLeft", "MetaRight", "ShiftLeft", "ShiftRight",
-]);
-const shortcutNamedCodes = new Set([
-  "Backquote", "Backslash", "BracketLeft", "BracketRight", "Pause", "Comma", "Equal", "Minus", "Period", "Quote", "Semicolon", "Slash",
-  "Backspace", "CapsLock", "Enter", "Space", "Tab", "Delete", "End", "Home", "Insert", "PageDown", "PageUp", "PrintScreen", "ScrollLock",
-  "ArrowDown", "ArrowLeft", "ArrowRight", "ArrowUp", "NumLock", "NumpadAdd", "NumpadDecimal", "NumpadDivide", "NumpadEnter", "NumpadEqual",
-  "NumpadMultiply", "NumpadSubtract", "AudioVolumeDown", "AudioVolumeUp", "AudioVolumeMute", "MediaPlay", "MediaPause", "MediaPlayPause",
-  "MediaStop", "MediaTrackNext", "MediaTrackPrevious",
-]);
+const launcherSwitches = [
+  ["startAtLogin", zhCN.startAtLogin, zhCN.startAtLoginDescription],
+  ["closeOnBlur", zhCN.closeOnBlur, zhCN.closeOnBlurDescription],
+  ["keepLastInput", zhCN.keepLastInputSetting, zhCN.keepLastInputDescription],
+  ["compactWhenEmpty", zhCN.compactWhenEmpty, zhCN.compactWhenEmptyDescription],
+  ["showDockIcon", zhCN.showDockIcon, zhCN.showDockIconDescription],
+] as const;
 
-function isSupportedShortcutCode(code: string) {
-  return /^(?:Key[A-Z]|Digit[0-9]|Numpad[0-9]|F(?:[1-9]|1[0-9]|2[0-4]))$/.test(code)
-    || shortcutNamedCodes.has(code);
-}
+const geometry = [
+  ["windowWidthPx", zhCN.launcherWindowWidth, zhCN.launcherWindowWidthDescription, 560, 1200],
+  ["windowHeightPx", zhCN.launcherWindowHeight, zhCN.launcherWindowHeightDescription, 320, 720],
+  ["horizontalOffsetPx", zhCN.launcherHorizontalOffset, zhCN.launcherHorizontalOffsetDescription, -400, 400],
+  ["verticalOffsetPx", zhCN.launcherVerticalOffset, zhCN.launcherVerticalOffsetDescription, -240, 240],
+] as const;
 
-function shortcutFromKeyboardEvent(event: {
-  code: string;
-  altKey: boolean;
-  ctrlKey: boolean;
-  metaKey: boolean;
-  shiftKey: boolean;
+const delays = [
+  ["emptyQueryDebounceMs", zhCN.emptyQueryDebounce, zhCN.emptyQueryDebounceDescription],
+  ["nonEmptyQueryDebounceMs", zhCN.nonEmptyQueryDebounce, zhCN.nonEmptyQueryDebounceDescription],
+] as const;
+
+function NumberField({ label, value, min, max, unit, disabled, onChange }: {
+  label: string; value: number; min: number; max: number; unit: string;
+  disabled: boolean; onChange: (value: number) => void;
 }) {
-  if (shortcutModifierCodes.has(event.code)) return { kind: "waiting" as const };
-  if (!event.altKey && !event.ctrlKey && !event.metaKey) return { kind: "missing-modifier" as const };
-  if (!isSupportedShortcutCode(event.code)) return { kind: "unsupported" as const };
-  const parts: string[] = [];
-  if (event.shiftKey) parts.push("shift");
-  if (event.ctrlKey) parts.push("control");
-  if (event.altKey) parts.push("alt");
-  if (event.metaKey) parts.push("super");
-  parts.push(event.code);
-  return { kind: "shortcut" as const, value: parts.join("+") };
-}
-
-function displayShortcut(value: string, isMac: boolean) {
-  const parts = value.split("+").map((part) => part.trim()).filter(Boolean);
-  return parts.map((part) => {
-    const token = part.toLowerCase();
-    if (token === "control" || token === "ctrl") return "Ctrl";
-    if (token === "alt" || token === "option") return isMac ? "Option" : "Alt";
-    if (token === "shift") return "Shift";
-    if (["super", "command", "cmd", "meta"].includes(token)) return isMac ? "Command" : "Win";
-    if (/^key[a-z]$/i.test(part)) return part.slice(3).toUpperCase();
-    if (/^digit[0-9]$/i.test(part)) return part.slice(5);
-    return part;
-  }).join(" + ");
-}
-
-function queryDebounceFromInput(value: string) {
-  const parsed = Number(value);
-  if (!Number.isFinite(parsed)) return 0;
-  return Math.min(maximumQueryDebounceMs, Math.max(0, Math.trunc(parsed)));
-}
-
-type PixelRangeControlProps = {
-  value: number;
-  minimum: number;
-  maximum: number;
-  legalMinimum: number;
-  legalMaximum: number;
-  label: string;
-  disabled: boolean;
-  onChange: (value: number) => void;
-};
-
-function PixelRangeControl({ value, minimum, maximum, legalMinimum, legalMaximum, label, disabled, onChange }: PixelRangeControlProps) {
-  const [numberDraft, setNumberDraft] = useState(String(value));
-  useEffect(() => { setNumberDraft(String(value)); numberRef.current?.setCustomValidity(""); }, [value]);
-  const numberRef = useRef<HTMLInputElement>(null);
-  const commitNumberDraft = () => {
-    const next = Number(numberDraft);
-    const valid = numberDraft.trim() !== "" && Number.isInteger(next) && next >= legalMinimum && next <= legalMaximum;
-    numberRef.current?.setCustomValidity(valid ? "" : ui.numberRange.replace("{min}", String(legalMinimum)).replace("{max}", String(legalMaximum)));
-    if (valid && next !== value) onChange(next);
-  };
-  return (
-    <span className="pixel-range-control">
-      <input
-        type="range"
-        aria-label={label}
-        title={ui.comfortableRange}
-        min={minimum}
-        max={maximum}
-        step={1}
-        disabled={disabled}
-        value={value}
-        onChange={(event) => {
-          const next = Number(event.target.value);
-          setNumberDraft(String(next));
-          numberRef.current?.setCustomValidity("");
-          onChange(next);
-        }}
-      />
-      <span className="pixel-number-input">
-        <input
-          ref={numberRef}
-          aria-label={`${label} (${zhCN.pixels})`}
-          type="number"
-          min={legalMinimum}
-          max={legalMaximum}
-          step={1}
-          disabled={disabled}
-          value={numberDraft}
-          onChange={(event) => { setNumberDraft(event.target.value); event.target.setCustomValidity(""); }}
-          onBlur={commitNumberDraft}
-          onKeyDown={(event) => {
-            if (event.key === "Enter") { event.preventDefault(); event.currentTarget.blur(); }
-            if (event.key === "Escape") {
-              event.stopPropagation();
-              setNumberDraft(String(value));
-              event.currentTarget.setCustomValidity("");
-            }
-          }}
-        />
-        <span>{zhCN.pixels}</span>
-      </span>
-    </span>
-  );
+  const [text, setText] = useState(String(value));
+  useEffect(() => setText(String(value)), [value]);
+  return <span className="pixel-number-input">
+    <input type="number" required min={min} max={max} disabled={disabled} value={text}
+      aria-label={label + " (" + unit + ")"}
+      onChange={event => {
+        const input = event.currentTarget;
+        setText(input.value);
+        if (input.validity.valid && input.valueAsNumber !== value) onChange(input.valueAsNumber);
+      }}
+      onKeyDown={event => {
+        if (event.key === "Enter") { event.preventDefault(); event.currentTarget.blur(); }
+        if (event.key === "Escape" && text !== String(value)) {
+          event.stopPropagation();
+          setText(String(value));
+        }
+      }} />
+    <span>{unit}</span>
+  </span>;
 }
 
 function createId(prefix: string) {
@@ -242,50 +143,19 @@ function nextAvailableKeyword(config: AppConfig, prefix: string) {
   return `${prefix}${suffix}`;
 }
 
-function cloneScript(command: ScriptCommandConfig): ScriptCommandConfig {
-  return { ...command, aliases: [...command.aliases] };
-}
-
-function cloneWebSearch(search: WebSearchConfig): WebSearchConfig {
-  return { ...search, aliases: [...search.aliases] };
-}
-
-function cloneTranslation(translation: TranslationConfig): TranslationConfig {
-  return { ...translation, aliases: [...translation.aliases] };
-}
-
-function cloneTerminal(terminal: TerminalCommandConfig): TerminalCommandConfig {
-  return { ...terminal };
+function upsert<T extends { id: string }>(items: T[], value: T) {
+  return items.some(item => item.id === value.id)
+    ? items.map(item => item.id === value.id ? value : item)
+    : [...items, value];
 }
 
 function applyEditor(config: AppConfig, editor: EditorState): AppConfig {
-  if (editor.kind === "terminal") {
-    return {
-      ...config,
-      launcher: { ...config.launcher, terminal: cloneTerminal(editor.value) },
-    };
+  switch (editor.kind) {
+    case "terminal": return { ...config, launcher: { ...config.launcher, terminal: editor.value } };
+    case "translation": return { ...config, translation: editor.value };
+    case "script": return { ...config, scriptCommands: upsert(config.scriptCommands, editor.value) };
+    case "web": return { ...config, webSearches: upsert(config.webSearches, editor.value) };
   }
-  if (editor.kind === "translation") {
-    return { ...config, translation: cloneTranslation(editor.value) };
-  }
-  if (editor.kind === "script") {
-    const value = cloneScript(editor.value);
-    const found = config.scriptCommands.some((command) => command.id === editor.id);
-    return {
-      ...config,
-      scriptCommands: found
-        ? config.scriptCommands.map((command) => command.id === editor.id ? value : command)
-        : [...config.scriptCommands, value],
-    };
-  }
-  const value = cloneWebSearch(editor.value);
-  const found = config.webSearches.some((search) => search.id === editor.id);
-  return {
-    ...config,
-    webSearches: found
-      ? config.webSearches.map((search) => search.id === editor.id ? value : search)
-      : [...config.webSearches, value],
-  };
 }
 
 function Settings() {
@@ -301,31 +171,22 @@ function Settings() {
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const [autoSaving, setAutoSaving] = useState(false);
-  const [autoSaveNeedsRetry, setAutoSaveNeedsRetry] = useState(false);
-  const [recordingHotkey, setRecordingHotkey] = useState(false);
+  const [failedDraft, setFailedDraft] = useState<AppConfig | null>(null);
   const [changingConfigLocation, setChangingConfigLocation] = useState(false);
   const [pendingRemoval, setPendingRemoval] = useState<PendingRemoval | null>(null);
   const [appearanceDirty, setAppearanceDirty] = useState(false);
   const [appearanceResetToken, setAppearanceResetToken] = useState(0);
-  const [detailTarget, setDetailTarget] = useState<HTMLDivElement | null>(null);
+  const detailTarget = useRef<HTMLDivElement>(null);
   const [commandFilter, setCommandFilter] = useState("");
   const [pendingAction, setPendingAction] = useState<{ kind: "switch" | "close" | "discard"; run: () => void } | null>(null);
   const formRef = useRef<HTMLFormElement>(null);
-  const hotkeyButtonRef = useRef<HTMLButtonElement | null>(null);
-  const draftRevisionRef = useRef(0);
   const draftRef = useRef<AppConfig | null>(null);
-  const persistedSignatureRef = useRef("");
-  const autoSaveDesiredRef = useRef<{ config: AppConfig; signature: string; revision: number } | null>(null);
-  const autoSaveRevisionRef = useRef(0);
-  const autoSaveBlockedRef = useRef(false);
-  const autoSaveRunningRef = useRef(false);
+  const savedSignature = useMemo(() => JSON.stringify(view?.config), [view?.config]);
+  const draftSignature = useMemo(() => JSON.stringify(draft), [draft]);
   const statusTimerRef = useRef<number | null>(null);
-  const hotkeyOperationRef = useRef<Promise<void>>(Promise.resolve());
-  const hotkeyCleanupErrorRef = useRef(false);
-  const hotkeyCapturePendingRef = useRef(false);
 
   const editorDirty = Boolean(editor && (editor.original === null || JSON.stringify(editor.value) !== JSON.stringify(editor.original)));
-  const configDirty = Boolean(draft && JSON.stringify(draft) !== persistedSignatureRef.current);
+  const configDirty = Boolean(draft && draftSignature !== savedSignature);
   const credentialsDirty = Boolean(apiKey || youdaoAppKey || youdaoAppSecret);
   const hasUnsaved = configDirty || editorDirty || appearanceDirty || credentialsDirty;
 
@@ -344,58 +205,13 @@ function Settings() {
     }, 1600);
   }, []);
 
-  const changeHotkeyRecordingBackend = useCallback((recording: boolean) => {
-    const operation = hotkeyOperationRef.current
-      .catch(() => undefined)
-      .then(() => invoke<void>("set_hotkey_recording", { recording }));
-    hotkeyOperationRef.current = operation.catch(() => undefined);
-    return operation;
-  }, []);
+  const updateLauncher = (patch: Partial<AppConfig["launcher"]>) =>
+    setDraft(current => current && { ...current, launcher: { ...current.launcher, ...patch } });
 
-  const stopHotkeyRecording = useCallback(async () => {
-    setRecordingHotkey(false);
-    try {
-      await changeHotkeyRecordingBackend(false);
-      if (hotkeyCleanupErrorRef.current) {
-        hotkeyCleanupErrorRef.current = false;
-        setError("");
-      }
-      return true;
-    } catch (recordingError) {
-      hotkeyCleanupErrorRef.current = true;
-      setRecordingHotkey(true);
-      setError(String(recordingError));
-      return false;
-    }
-  }, [changeHotkeyRecordingBackend]);
-
-  const beginHotkeyRecording = useCallback(async () => {
+  const captureHotkey = useCallback((globalHotkey: string) => {
     setError("");
-    hotkeyCapturePendingRef.current = false;
-    try {
-      await changeHotkeyRecordingBackend(true);
-      setRecordingHotkey(true);
-    } catch (recordingError) {
-      setError(String(recordingError));
-    }
-  }, [changeHotkeyRecordingBackend]);
-
-  const finishHotkeyCapture = useCallback((value: string) => {
-    if (hotkeyCapturePendingRef.current) return;
-    hotkeyCapturePendingRef.current = true;
-    setError("");
-    void (async () => {
-      try {
-        if (!await stopHotkeyRecording()) return;
-        setDraft((current) => current ? {
-          ...current,
-          launcher: { ...current.launcher, globalHotkey: value },
-        } : current);
-      } finally {
-        hotkeyCapturePendingRef.current = false;
-      }
-    })();
-  }, [setDraft, stopHotkeyRecording]);
+    setDraft(current => current && { ...current, launcher: { ...current.launcher, globalHotkey } });
+  }, [setDraft]);
 
   const hideWindow = useCallback(async () => {
     try {
@@ -406,12 +222,10 @@ function Settings() {
   }, []);
 
   const discardDrafts = useCallback(() => {
-    autoSaveDesiredRef.current = null;
-    autoSaveBlockedRef.current = true;
-    setAutoSaveNeedsRetry(false);
+    setFailedDraft(null);
     if (view) { setDraft(view.config); applySettingsAppearance(view.config.settingsTheme); }
     setEditor(null);
-    setApiKey(""); setYoudaoAppKey(""); setYoudaoAppSecret("");
+    resetTranslationCredentialDrafts();
     setAppearanceResetToken((token) => token + 1);
     setAppearanceDirty(false);
     setError("");
@@ -419,6 +233,8 @@ function Settings() {
 
   const close = useCallback(async () => {
     if (saving || autoSaving || changingConfigLocation) return;
+    const dialog = document.querySelector<HTMLDialogElement>("dialog[open]");
+    if (dialog) { dialog.dispatchEvent(new Event("cancel", { cancelable: true })); return; }
     if (hasUnsaved) {
       setPendingAction({ kind: "close", run: () => { discardDrafts(); void hideWindow(); } });
     } else await hideWindow();
@@ -440,199 +256,70 @@ function Settings() {
     else run();
   };
 
-  const queueAutoSave = useCallback((config: AppConfig) => {
-    const request = {
-      config,
-      signature: JSON.stringify(config),
-      revision: ++autoSaveRevisionRef.current,
-    };
-    autoSaveDesiredRef.current = request;
-    autoSaveBlockedRef.current = false;
-    setAutoSaveNeedsRetry(false);
-    if (autoSaveRunningRef.current) return;
+  const persist = useCallback(async (config: AppConfig) => {
+    const source = draftRef.current;
+    setError("");
+    const next = await invoke<AppConfigView>("save_app_config", { config });
+    setFailedDraft(null);
+    setView(next);
+    applySettingsAppearance(next.config.settingsTheme);
+    if (draftRef.current !== source) return false;
+    setDraft(next.config);
+    return true;
+  }, [setDraft]);
 
-    const flush = async () => {
-      autoSaveRunningRef.current = true;
+  // Compare the newest draft with the last completed write. An edit can
+  // revert to the previous value while its replacement is still in flight.
+  useEffect(() => {
+    if (failedDraft && failedDraft !== draft) {
+      setFailedDraft(null);
+      setError("");
+    }
+    if (!draft || draft.saveSettingsManually || !configDirty || view?.configReadOnly
+        || saving || autoSaving || changingConfigLocation || pendingAction || draft === failedDraft) return;
+    const timer = window.setTimeout(async () => {
+      if (draftRef.current !== draft) return;
       setAutoSaving(true);
       try {
-        while (autoSaveDesiredRef.current && !autoSaveBlockedRef.current) {
-          const currentRequest = autoSaveDesiredRef.current;
-          if (currentRequest.signature === persistedSignatureRef.current) {
-            if (autoSaveDesiredRef.current?.revision === currentRequest.revision) {
-              autoSaveDesiredRef.current = null;
-            }
-            continue;
-          }
-          setError("");
-          try {
-            const next = await invoke<AppConfigView>("save_app_config", { config: currentRequest.config });
-            const normalizedSignature = JSON.stringify(next.config);
-            persistedSignatureRef.current = normalizedSignature;
-            setView(next);
-            const currentDraft = draftRef.current;
-            if (currentDraft && JSON.stringify(currentDraft) === currentRequest.signature) {
-              draftRef.current = next.config;
-              setDraft(next.config);
-              applySettingsAppearance(next.config.settingsTheme);
-              showStatus(t.savedAutomatically);
-            }
-            const latest = autoSaveDesiredRef.current;
-            if (
-              latest?.revision === currentRequest.revision
-              || latest?.signature === currentRequest.signature
-              || latest?.signature === normalizedSignature
-            ) {
-              autoSaveDesiredRef.current = null;
-            }
-          } catch (saveError) {
-            const latest = autoSaveDesiredRef.current;
-            if (!latest || latest.revision === currentRequest.revision) {
-              autoSaveBlockedRef.current = true;
-              setAutoSaveNeedsRetry(true);
-              setError(`${t.autoSaveFailed}：${String(saveError)}`);
-            }
-          }
+        if (await persist(draft)) showStatus(t.savedAutomatically);
+      } catch (reason) {
+        if (draft === draftRef.current) {
+          setFailedDraft(draft);
+          setError(t.autoSaveFailed + "，" + String(reason));
         }
       } finally {
-        autoSaveRunningRef.current = false;
         setAutoSaving(false);
       }
-    };
-    void flush();
-  }, [showStatus]);
-
-  const refresh = useCallback(async () => {
-    try {
-      const next = await loadAppConfig();
-      persistedSignatureRef.current = JSON.stringify(next.config);
-      autoSaveDesiredRef.current = null;
-      autoSaveBlockedRef.current = false;
-      setAutoSaveNeedsRetry(false);
-      draftRef.current = next.config;
-      setView(next);
-      setDraft(next.config);
-      setEditor(null);
-      setApiKey("");
-      setYoudaoAppKey("");
-      setYoudaoAppSecret("");
-      applySettingsAppearance(next.config.settingsTheme);
-      if (next.configLoadWarning) setError(next.configLoadWarning);
-    } catch (loadError) {
-      setError(`${t.loadFailed}：${String(loadError)}`);
-    }
-  }, []);
-
-  useEffect(() => {
-    void refresh();
-  }, [refresh]);
-
-  useEffect(() => () => {
-    if (statusTimerRef.current !== null) window.clearTimeout(statusTimerRef.current);
-    void changeHotkeyRecordingBackend(false);
-  }, [changeHotkeyRecordingBackend]);
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [draft, configDirty, view?.configReadOnly, saving, autoSaving, changingConfigLocation, pendingAction, failedDraft, persist, showStatus]);
 
   useEffect(() => {
     let active = true;
-    let unlistenStopped: (() => void) | undefined;
-    let unlistenError: (() => void) | undefined;
-    let unlistenCaptured: (() => void) | undefined;
-    void listen("hotkey-recording-stopped", () => {
-      setRecordingHotkey(false);
-      if (hotkeyCleanupErrorRef.current) {
-        hotkeyCleanupErrorRef.current = false;
-        setError("");
-      }
-    }).then((dispose) => {
-      if (active) unlistenStopped = dispose;
-      else dispose();
-    });
-    void listen<string>("hotkey-recording-error", (event) => {
-      hotkeyCleanupErrorRef.current = true;
-      setError(event.payload);
-    }).then((dispose) => {
-      if (active) unlistenError = dispose;
-      else dispose();
-    });
-    void listen<string>("hotkey-recording-captured", (event) => {
-      finishHotkeyCapture(event.payload);
-    }).then((dispose) => {
-      if (active) unlistenCaptured = dispose;
-      else dispose();
-    });
+    void loadAppConfig().then(next => {
+      if (!active) return;
+      setView(next);
+      setDraft(next.config);
+      applySettingsAppearance(next.config.settingsTheme);
+      if (next.configLoadWarning) setError(next.configLoadWarning);
+    }).catch(error => { if (active) setError(t.loadFailed + "，" + String(error)); });
     return () => {
       active = false;
-      unlistenStopped?.();
-      unlistenError?.();
-      unlistenCaptured?.();
+      if (statusTimerRef.current !== null) window.clearTimeout(statusTimerRef.current);
     };
-  }, [finishHotkeyCapture]);
-
-  useEffect(() => {
-    draftRevisionRef.current += 1;
-  }, [draft, editor]);
-
-  useEffect(() => {
-    if (
-      !draft
-      || draft.saveSettingsManually
-      || saving
-      || view?.configReadOnly
-      || JSON.stringify(draft) === persistedSignatureRef.current
-    ) return;
-    const timer = window.setTimeout(() => queueAutoSave(draft), 180);
-    return () => window.clearTimeout(timer);
-  }, [draft, editor, queueAutoSave, saving, view?.configReadOnly]);
-
-  useEffect(() => {
-    if (!recordingHotkey) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      if (event.key === "Escape" && !event.altKey && !event.ctrlKey && !event.metaKey) {
-        void stopHotkeyRecording();
-        return;
-      }
-      const captured = shortcutFromKeyboardEvent(event);
-      if (captured.kind === "waiting") return;
-      if (captured.kind === "missing-modifier") {
-        setError(zhCN.hotkeyRequiresModifier);
-        return;
-      }
-      if (captured.kind === "unsupported") {
-        setError(zhCN.hotkeyUnsupportedKey);
-        return;
-      }
-      setError("");
-      finishHotkeyCapture(captured.value);
-    };
-    const onPointerDown = (event: PointerEvent) => {
-      if (!hotkeyButtonRef.current?.contains(event.target as Node)) {
-        void stopHotkeyRecording();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    window.addEventListener("pointerdown", onPointerDown, true);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown, true);
-      window.removeEventListener("pointerdown", onPointerDown, true);
-    };
-  }, [finishHotkeyCapture, recordingHotkey, stopHotkeyRecording]);
+  }, [setDraft]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented || document.querySelector("dialog[open]")) return;
+      if (event.defaultPrevented || event.isComposing || document.querySelector("dialog[open]")) return;
+      if ((event.ctrlKey || event.metaKey) && event.code === "KeyS") {
+        event.preventDefault();
+        formRef.current?.querySelector<HTMLButtonElement>(".settings-actions .primary-button:enabled")?.click();
+        return;
+      }
+      if (event.key !== "Escape") return;
       if (saving || autoSaving) return;
-      if (pendingRemoval) {
-        event.preventDefault();
-        setPendingRemoval(null);
-        return;
-      }
-      if (recordingHotkey) {
-        event.preventDefault();
-        void stopHotkeyRecording();
-        return;
-      }
-      if (editor) {
+      if (editor && section === "configuration" && active) {
         event.preventDefault();
         guardEditorChange(cancelEditor);
       } else {
@@ -641,33 +328,19 @@ function Settings() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [close, editor, editorDirty, credentialsDirty, pendingRemoval, recordingHotkey, saving, autoSaving, stopHotkeyRecording]);
+  }, [close, editor, editorDirty, credentialsDirty, saving, autoSaving, section, category]);
 
   const save = async () => {
     if (!draft || saving || autoSaving || view?.configReadOnly) return;
     if (credentialsDirty) { setError(ui.credentialsUnsaved); return; }
     if (!validateVisibleFields(formRef.current)) return;
-    const config = editor ? applyEditor(draft, editor) : draft;
-    const startedAtRevision = draftRevisionRef.current;
-    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    const latest = draftRef.current ?? draft;
+    const config = editor ? applyEditor(latest, editor) : latest;
     setSaving(true);
-    setError("");
     try {
-      const next = await invoke<AppConfigView>("save_app_config", { config });
-      persistedSignatureRef.current = JSON.stringify(next.config);
-      autoSaveDesiredRef.current = null;
-      autoSaveBlockedRef.current = false;
-      setAutoSaveNeedsRetry(false);
-      setView(next);
-      if (draftRevisionRef.current === startedAtRevision) {
-        draftRef.current = next.config;
-        setDraft(next.config);
-        setEditor(null);
-        applySettingsAppearance(next.config.settingsTheme);
-        showStatus(zhCN.saved);
-      } else {
-        showStatus(t.savedWithPendingChanges);
-      }
+      const current = await persist(config);
+      if (current) setEditor(null);
+      showStatus(current ? zhCN.saved : t.savedWithPendingChanges);
     } catch (saveError) {
       setError(String(saveError));
     } finally {
@@ -675,68 +348,34 @@ function Settings() {
     }
   };
 
-  const saveTranslationCredentials = async (provider: TranslationProvider) => {
+  const updateCredentials = async (provider: TranslationProvider, clear = false) => {
     if (saving || autoSaving || view?.configReadOnly) return;
+    if (clear && !window.confirm(t.confirmClearCredentials.replace("{provider}", translationProviderLabels[provider]))) return;
     setSaving(true);
     setError("");
     try {
-      const next = await invoke<AppConfigView>("set_translation_credentials", {
+      const next = clear ? await invoke<AppConfigView>("clear_translation_credentials", { provider })
+        : await invoke<AppConfigView>("set_translation_credentials", {
         provider,
         apiKey: provider === "youdao" ? null : apiKey,
         appKey: provider === "youdao" ? youdaoAppKey : null,
         appSecret: provider === "youdao" ? youdaoAppSecret : null,
       });
       setView(next);
-      setApiKey("");
-      setYoudaoAppKey("");
-      setYoudaoAppSecret("");
-      showStatus(t.credentialsSaved);
+      resetTranslationCredentialDrafts();
+      showStatus(clear ? t.credentialsCleared : t.credentialsSaved);
     } catch (saveError) {
       setError(String(saveError));
     } finally { setSaving(false); }
   };
 
-  const clearTranslationCredentials = async (provider: TranslationProvider) => {
-    if (saving || autoSaving || view?.configReadOnly) return;
-    if (!window.confirm(t.confirmClearCredentials.replace("{provider}", translationProviderLabels[provider]))) return;
-    setSaving(true);
+  const openLocation = async (configuredPath?: string) => {
     setError("");
     try {
-      const next = await invoke<AppConfigView>("clear_translation_credentials", { provider });
-      setView(next);
-      setApiKey("");
-      setYoudaoAppKey("");
-      setYoudaoAppSecret("");
-      showStatus(t.credentialsCleared);
-    } catch (clearError) {
-      setError(String(clearError));
-    } finally { setSaving(false); }
-  };
-
-  const rebuildIndex = async () => {
-    try {
-      await invoke("rebuild_file_index");
-      setStatus(t.rebuildStarted);
-    } catch (rebuildError) {
-      setError(String(rebuildError));
-    }
-  };
-
-  const revealScript = async (configuredPath: string) => {
-    setError("");
-    try {
-      await invoke("reveal_script_in_folder", { configuredPath });
-    } catch (revealError) {
-      setError(String(revealError));
-    }
-  };
-
-  const openConfigDirectory = async () => {
-    setError("");
-    try {
-      await invoke("open_config_directory");
-    } catch (openError) {
-      setError(String(openError));
+      if (configuredPath) await invoke("reveal_script_in_folder", { configuredPath });
+      else await invoke("open_config_directory");
+    } catch (error) {
+      setError(String(error));
     }
   };
 
@@ -745,7 +384,6 @@ function Settings() {
     setError("");
     try {
       const next = await invoke<AppConfigView>("change_config_directory", { directory });
-      persistedSignatureRef.current = JSON.stringify(next.config);
       setView(next);
       showStatus(t.configLocationChanged);
     } catch (locationError) {
@@ -787,11 +425,8 @@ function Settings() {
       await invoke("validate_app_config", { config });
       if (draft.saveSettingsManually) { setDraft(config); showStatus(ui.editorDraft); }
       else {
-        const next = await invoke<AppConfigView>("save_app_config", { config });
-        persistedSignatureRef.current = JSON.stringify(next.config);
-        autoSaveDesiredRef.current = null; autoSaveBlockedRef.current = false;
-        setAutoSaveNeedsRetry(false); setView(next); setDraft(next.config);
-        applySettingsAppearance(next.config.settingsTheme); showStatus(ui.editorSaved);
+        await persist(config);
+        showStatus(ui.editorSaved);
       }
       setEditor(null);
     } catch (saveError) { setError(String(saveError)); }
@@ -803,141 +438,76 @@ function Settings() {
     setEditor(null);
   }
 
+  useLayoutEffect(() => {
+    formRef.current?.querySelector(".settings-scroll")?.scrollTo(0, 0);
+  }, [section, category]);
+
   const changeSection = (next: Section) => { setSection(next); setCommandFilter(""); };
   const changeCategory = (next: ConfigurationCategory) => { setSection("configuration"); setCategory(next); setCommandFilter(""); };
-  const openScript = (command: ScriptCommandConfig) => {
-    if (editor?.kind === "script" && editor.id === command.id) return;
-    guardEditorChange(() => { resetTranslationCredentialDrafts(); setEditor({ kind: "script", id: command.id, original: cloneScript(command), value: cloneScript(command) }); });
-  };
-  const openWebSearch = (search: WebSearchConfig) => {
-    if (editor?.kind === "web" && editor.id === search.id) return;
-    guardEditorChange(() => { resetTranslationCredentialDrafts(); setEditor({ kind: "web", id: search.id, original: cloneWebSearch(search), value: cloneWebSearch(search) }); });
-  };
-  const openTranslation = () => {
-    if (!draft || editor?.kind === "translation") return;
-    guardEditorChange(() => { resetTranslationCredentialDrafts(); setEditor({ kind: "translation", id: "translation", original: cloneTranslation(draft.translation), value: cloneTranslation(draft.translation) }); });
-  };
-  const openTerminal = () => {
-    if (!draft || editor?.kind === "terminal") return;
-    guardEditorChange(() => { resetTranslationCredentialDrafts(); setEditor({ kind: "terminal", id: "terminal", original: cloneTerminal(draft.launcher.terminal), value: cloneTerminal(draft.launcher.terminal) }); });
+  useLayoutEffect(() => { detailTarget.current?.scrollTo(0, 0); }, [editor?.id, category]);
+
+  const openEditor = (next: EditorState) => {
+    if (editor?.kind === next.kind && editor.id === next.id) return;
+    guardEditorChange(() => {
+      resetTranslationCredentialDrafts();
+      if (!next.original) setCommandFilter("");
+      setEditor(next);
+    });
   };
 
-  const addScript = () => {
+  function addCommand(kind: "script" | "web") {
     if (!draft) return;
-    const nextDraft = draft;
-    const command: ScriptCommandConfig = {
-      id: createId("script"),
-      name: t.newScript,
-      keyword: nextAvailableKeyword(nextDraft, "cmd"),
-      description: "",
-      iconDataUrl: "",
-      inputHint: "",
-      aliases: [],
-      enabled: true,
-      runtime: "python",
-      scriptPath: "",
-      resultAction: "copy",
-      immediate: false,
-      debounceMs: 50,
-      timeoutMs: 3000,
-    };
-    guardEditorChange(() => { resetTranslationCredentialDrafts(); setCategory("scripts"); setCommandFilter(""); setEditor({ kind: "script", id: command.id, original: null, value: cloneScript(command) }); });
-  };
+    const id = createId(kind);
+    const common = { id, description: "", iconDataUrl: "", inputHint: "", aliases: [], enabled: true };
+    if (kind === "web") {
+      openEditor({ kind, id, original: null, value: {
+        ...common, name: t.newWebSearch, keyword: nextAvailableKeyword(draft, "web"),
+        urlTemplate: "https://example.com/search?q={query}",
+      } });
+    } else {
+      openEditor({ kind, id, original: null, value: {
+        ...common, name: t.newScript, keyword: nextAvailableKeyword(draft, "cmd"), runtime: "python",
+        scriptPath: "", resultAction: "copy", immediate: false, debounceMs: 50, timeoutMs: 3000,
+      } });
+    }
+  }
 
-  const addWebSearch = () => {
-    if (!draft) return;
-    const nextDraft = draft;
-    const search: WebSearchConfig = {
-      id: createId("web"),
-      name: t.newWebSearch,
-      keyword: nextAvailableKeyword(nextDraft, "web"),
-      description: "",
-      iconDataUrl: "",
-      inputHint: "",
-      aliases: [],
-      enabled: true,
-      urlTemplate: "https://example.com/search?q={query}",
-    };
-    guardEditorChange(() => { resetTranslationCredentialDrafts(); setCategory("web"); setCommandFilter(""); setEditor({ kind: "web", id: search.id, original: null, value: cloneWebSearch(search) }); });
-  };
-
-  const removeScript = (command: ScriptCommandConfig) => {
-    setPendingRemoval({ kind: "script", id: command.id, name: command.name || t.unnamed });
-  };
-
-  const removeWebSearch = (search: WebSearchConfig) => {
-    setPendingRemoval({ kind: "web", id: search.id, name: search.name || t.unnamed });
-  };
-
-  const confirmRemoval = () => {
+  function confirmRemoval() {
     if (!draft || !pendingRemoval) return;
-    const next = pendingRemoval.kind === "script"
-      ? {
-          ...draft,
-          scriptCommands: draft.scriptCommands.filter((item) => item.id !== pendingRemoval.id),
-        }
-      : {
-          ...draft,
-          webSearches: draft.webSearches.filter((item) => item.id !== pendingRemoval.id),
-        };
-    setDraft(next);
+    const { kind, id } = pendingRemoval;
+    setDraft(kind === "script"
+      ? { ...draft, scriptCommands: draft.scriptCommands.filter(item => item.id !== id) }
+      : { ...draft, webSearches: draft.webSearches.filter(item => item.id !== id) });
     setEditor(null);
     setPendingRemoval(null);
-  };
+  }
 
   const changeSaveMode = async (saveSettingsManually: boolean) => {
     if (!draft || saving || autoSaving || view?.configReadOnly) return;
     if (hasUnsaved) { setError(ui.saveModeDirty); return; }
-    const previous = draft;
-    const next = { ...draft, saveSettingsManually };
-    draftRef.current = next;
-    setDraft(next);
     setSaving(true);
-    setError("");
     try {
-      const saved = await invoke<AppConfigView>("save_app_config", { config: next });
-      persistedSignatureRef.current = JSON.stringify(saved.config);
-      autoSaveDesiredRef.current = null;
-      autoSaveBlockedRef.current = false;
-      setAutoSaveNeedsRetry(false);
-      draftRef.current = saved.config;
-      setView(saved);
-      setDraft(saved.config);
-      applySettingsAppearance(saved.config.settingsTheme);
+      await persist({ ...draft, saveSettingsManually });
       showStatus(saveSettingsManually ? t.manualSaveEnabled : t.instantSaveEnabled);
     } catch (saveError) {
-      draftRef.current = previous;
-      setDraft(previous);
       setError(String(saveError));
     } finally {
       setSaving(false);
     }
   };
 
-  const setScriptEnabled = (id: string, enabled: boolean) => {
-    if (editor?.kind === "script" && editor.id === id) {
-      setEditor({ ...editor, value: { ...editor.value, enabled } }); return;
-    }
-    setDraft((current) => current ? { ...current, scriptCommands: current.scriptCommands.map((item) => item.id === id ? { ...item, enabled } : item) } : current);
-  };
-  const setWebSearchEnabled = (id: string, enabled: boolean) => {
-    if (editor?.kind === "web" && editor.id === id) {
-      setEditor({ ...editor, value: { ...editor.value, enabled } }); return;
-    }
-    setDraft((current) => current ? { ...current, webSearches: current.webSearches.map((item) => item.id === id ? { ...item, enabled } : item) } : current);
-  };
-  const setTranslationEnabled = (enabled: boolean) => {
-    if (editor?.kind === "translation") {
-      setEditor({ ...editor, value: { ...editor.value, enabled } }); return;
-    }
-    setDraft((current) => current ? { ...current, translation: { ...current.translation, enabled } } : current);
-  };
-  const setTerminalEnabled = (enabled: boolean) => {
-    if (editor?.kind === "terminal") {
-      setEditor({ ...editor, value: { ...editor.value, enabled } }); return;
-    }
-    setDraft((current) => current ? { ...current, launcher: { ...current.launcher, terminal: { ...current.launcher.terminal, enabled } } } : current);
-  };
+  const setCommandIcon = (iconDataUrl: string) => setEditor(current => {
+    if (current?.kind === "script") return { ...current, value: { ...current.value, iconDataUrl } };
+    if (current?.kind === "web") return { ...current, value: { ...current.value, iconDataUrl } };
+    return current;
+  });
+
+  function toggleCommand(item: EditorState, enabled: boolean) {
+    const next = { ...item };
+    next.value = { ...item.value, enabled };
+    if (item === editor) setEditor(next);
+    else setDraft(current => current && applyEditor(current, next));
+  }
 
   const updateAppearanceThemes = async (themes: Pick<AppConfig, "launcherTheme" | "settingsTheme">) => {
     const current = draftRef.current;
@@ -949,20 +519,9 @@ function Settings() {
     }
     if (saving || autoSaving) return false;
 
-    // Skin saves are an explicit product boundary even in instant-save mode.
-    // Persist them directly and lock the editor until the normalized response
-    // returns, so a delayed generic autosave cannot overwrite a second edit.
     setSaving(true);
-    setError("");
     try {
-      const saved = await invoke<AppConfigView>("save_app_config", { config: nextConfig });
-      persistedSignatureRef.current = JSON.stringify(saved.config);
-      autoSaveDesiredRef.current = null;
-      autoSaveBlockedRef.current = false;
-      setAutoSaveNeedsRetry(false);
-      setView(saved);
-      setDraft(saved.config);
-      applySettingsAppearance(saved.config.settingsTheme);
+      await persist(nextConfig);
       showStatus(t.savedAutomatically);
       return true;
     } catch (saveError) {
@@ -980,10 +539,11 @@ function Settings() {
     web: { title: t.webTab, description: ui.webDescription },
     services: { title: t.translation, description: ui.serviceDescription },
   };
-  const matchesFilter = (item: { name: string; keyword: string; description: string; id: string }) => editor?.id === item.id || `${item.name} ${item.keyword} ${item.description}`.toLocaleLowerCase().includes(commandFilter.toLocaleLowerCase());
-  const scriptItems = [...(draft?.scriptCommands ?? []), ...(editor?.kind === "script" && editor.original === null ? [editor.value] : [])].filter(matchesFilter);
-  const webItems = [...(draft?.webSearches ?? []), ...(editor?.kind === "web" && editor.original === null ? [editor.value] : [])].filter(matchesFilter);
-  const visibleEditor = editor && ((category === "scripts" && editor.kind === "script") || (category === "web" && editor.kind === "web") || (category === "services" && editor.kind === "translation") || (category === "builtins" && editor.kind === "terminal"));
+  const active = editor && editorCategories[editor.kind] === category ? editor : null;
+  const credentialConfigured = active?.kind === "translation" && !!view?.translationCredentialStatus[active.value.provider];
+  const removable = active?.kind === "script" || active?.kind === "web" ? active : null;
+  const rows = draft && section === "configuration" ? commandRows(draft, category, active, commandFilter) : [];
+  const readOnly = Boolean(view?.configReadOnly);
   const isMac = /Mac/i.test(browserPlatform);
   const isWindows = /Win/i.test(browserPlatform);
 
@@ -997,181 +557,77 @@ function Settings() {
         <button type="button" onClick={() => void close()} aria-label={zhCN.closeSettings}>×</button>
       </header>
 
-      <div
-        className={`settings-layout ${saving ? "saving" : ""}`}
-        inert={saving}
-        onInputCapture={(event) => {
-          if (!(event.target as HTMLElement).closest("[data-independent-config]")) {
-            draftRevisionRef.current += 1;
-          }
-        }}
-      >
+      <div className="settings-layout" inert={saving}>
         <aside className="settings-sidebar">
-          <div className="workspace-brand"><SuoIcon className="workspace-logo" iconStyle={draft?.settingsIconStyle} /><div><strong>Suo</strong><small>{ui.tagline}</small></div></div>
+          <div className="workspace-brand"><SuoIcon className="workspace-logo" iconStyle={draft?.settingsIconStyle} /><strong>Suo</strong></div>
           <nav aria-label={zhCN.settingsTitle}>
             <span className="nav-group-label">{ui.preferences}</span>
-            {(["general", "search"] as Section[]).map((key) => <button type="button" key={key} aria-current={section === key ? "page" : undefined} className={section === key ? "settings-nav-active" : ""} onClick={() => changeSection(key)}><NavIcon name={key} />{sectionCopy[key].title}</button>)}
+            {(["general", "search"] as Section[]).map((key) => <button type="button" key={key} aria-current={section === key ? "page" : undefined} onClick={() => changeSection(key)}><NavIcon name={key} />{sectionCopy[key].title}</button>)}
             <span className="nav-group-label">{ui.capabilities}</span>
-            {(["builtins", "scripts", "web", "services"] as ConfigurationCategory[]).map((key) => <button type="button" key={key} aria-current={section === "configuration" && category === key ? "page" : undefined} className={section === "configuration" && category === key ? "settings-nav-active" : ""} onClick={() => changeCategory(key)}><NavIcon name={key} />{categoryCopy[key].title}</button>)}
+            {(["builtins", "scripts", "web", "services"] as ConfigurationCategory[]).map((key) => <button type="button" key={key} aria-current={section === "configuration" && category === key ? "page" : undefined} onClick={() => changeCategory(key)}><NavIcon name={key} />{categoryCopy[key].title}</button>)}
             <span className="nav-group-label">{ui.personalization}</span>
-            <button type="button" aria-current={section === "appearance" ? "page" : undefined} className={section === "appearance" ? "settings-nav-active" : ""} onClick={() => changeSection("appearance")}><NavIcon name="appearance" />{zhCN.appearance}</button>
+            <button type="button" aria-current={section === "appearance" ? "page" : undefined} onClick={() => changeSection("appearance")}><NavIcon name="appearance" />{zhCN.appearance}</button>
           </nav>
           <small className="sidebar-bottom">{ui.localFirst}</small>
         </aside>
 
         <form ref={formRef} className="settings-content" aria-busy={saving} onSubmit={(event) => event.preventDefault()}>
           <div className="settings-heading">
-            <div>
               <h1>{(section === "configuration" ? categoryCopy[category] : sectionCopy[section]).title}</h1>
               <p>{(section === "configuration" ? categoryCopy[category] : sectionCopy[section]).description}</p>
-            </div>
-
           </div>
 
-          <div className={`settings-scroll ${section === "configuration" ? "command-page" : ""}`}>
+          <div className={`settings-scroll ${section}-page`}>
           {!draft ? (
             <div className="settings-note">{t.loading}</div>
           ) : (
             <>
               {section === "general" && (
-                <div className="settings-card">
+                <div className="general-settings" key={appearanceResetToken}>
+                  <section className="settings-group settings-card">
+                    <HotkeyRecorder value={draft.launcher.globalHotkey} isMac={isMac} disabled={readOnly} onCapture={captureHotkey} />
+                    {launcherSwitches.map(([key, label, description]) => (key !== "showDockIcon" || isMac) &&
+                      <label className="setting-row" key={key}>
+                        <div><strong>{label}</strong><small>{description}</small></div>
+                        <input className="switch" type="checkbox" disabled={readOnly} checked={draft.launcher[key]}
+                          onChange={event => updateLauncher({ [key]: event.target.checked })} />
+                      </label>)}
+                  </section>
+                  <h2>{ui.windowGeometry}</h2>
+                  <section className="settings-group">
+                    {geometry.map(([key, label, description, min, max]) => {
+                      const value = draft.launcher[key] ?? resolveLauncherTheme(draft.launcherTheme).windowWidthPx;
+                      return <div className="setting-row" key={key}>
+                        <div><strong>{label}</strong><small>{description}</small>
+                          {key === "windowWidthPx" && draft.launcher.windowWidthPx !== null &&
+                            <button type="button" className="draft-return" disabled={readOnly}
+                              onClick={() => updateLauncher({ windowWidthPx: null })}>{ui.followSkin}</button>}
+                        </div>
+                        <span className="pixel-range-control">
+                          <input type="range" aria-label={label} min={min} max={max} title={ui.comfortableRange}
+                            disabled={readOnly} value={value} onChange={event => updateLauncher({ [key]: event.target.valueAsNumber })} />
+                          <NumberField label={label} value={value} {...visualBounds.launcher[key]} unit={zhCN.pixels}
+                            disabled={readOnly} onChange={next => updateLauncher({ [key]: next })} />
+                        </span>
+                      </div>;
+                    })}
+                  </section>
+                  <h2>{ui.queryTiming}</h2>
+                  <section className="settings-group">
+                    {delays.map(([key, label, description]) => <div className="setting-row" key={key}>
+                      <div><strong>{label}</strong><small>{description}</small></div>
+                      <NumberField label={label} value={draft.launcher[key]} min={0} max={60000} unit={zhCN.milliseconds}
+                        disabled={readOnly} onChange={next => updateLauncher({ [key]: next })} />
+                    </div>)}
+                  </section>
+                  <h2>{ui.appSettings}</h2>
+                  <section className="settings-group">
                   <div className="setting-row icon-style-row">
                     <div><strong>{ui.iconStyle}</strong><small>{ui.iconStyleDescription}</small></div>
                     <div className="brand-style-options" role="group" aria-label={ui.iconStyle}>
-                      {(["transparentColor", "monochrome", "original"] as SettingsIconStyle[]).map((style) => <button type="button" key={style} aria-pressed={draft.settingsIconStyle === style} disabled={Boolean(view?.configReadOnly)} onClick={() => setDraft({ ...draft, settingsIconStyle: style })}><SuoIcon iconStyle={style} /><span>{ui[style]}</span></button>)}
+                      {(["transparentColor", "monochrome", "original"] as SettingsIconStyle[]).map((style) => <button type="button" key={style} aria-pressed={draft.settingsIconStyle === style} disabled={readOnly} onClick={() => setDraft({ ...draft, settingsIconStyle: style })}><SuoIcon iconStyle={style} /><span>{ui[style]}</span></button>)}
                     </div>
                   </div>
-                  <div className="setting-row">
-                    <div><strong>{zhCN.globalHotkey}</strong><small>{zhCN.globalHotkeyDescription}</small></div>
-                    <button
-                      ref={hotkeyButtonRef}
-                      className={`hotkey-recorder ${recordingHotkey ? "recording" : ""}`}
-                      type="button"
-                      disabled={saving || Boolean(view?.configReadOnly)}
-                      aria-label={zhCN.globalHotkey}
-                      onClick={() => {
-                        void beginHotkeyRecording();
-                      }}
-                    >
-                      {recordingHotkey ? zhCN.hotkeyRecording : displayShortcut(draft.launcher.globalHotkey, isMac)}
-                    </button>
-                  </div>
-                  <label className="setting-row">
-                    <div><strong>{zhCN.startAtLogin}</strong><small>{zhCN.startAtLoginDescription}</small></div>
-                    <input className="switch" type="checkbox" disabled={saving || Boolean(view?.configReadOnly)} checked={draft.launcher.startAtLogin} onChange={(event) => setDraft({ ...draft, launcher: { ...draft.launcher, startAtLogin: event.target.checked } })} />
-                  </label>
-                  <label className="setting-row">
-                    <div><strong>{zhCN.closeOnBlur}</strong><small>{zhCN.closeOnBlurDescription}</small></div>
-                    <input className="switch" type="checkbox" disabled={saving || Boolean(view?.configReadOnly)} checked={draft.launcher.closeOnBlur} onChange={(event) => setDraft({ ...draft, launcher: { ...draft.launcher, closeOnBlur: event.target.checked } })} />
-                  </label>
-                  <label className="setting-row">
-                    <div><strong>{zhCN.keepLastInputSetting}</strong><small>{zhCN.keepLastInputDescription}</small></div>
-                    <input className="switch" type="checkbox" disabled={saving || Boolean(view?.configReadOnly)} checked={draft.launcher.keepLastInput} onChange={(event) => setDraft({ ...draft, launcher: { ...draft.launcher, keepLastInput: event.target.checked } })} />
-                  </label>
-                  <label className="setting-row">
-                    <div><strong>{zhCN.compactWhenEmpty}</strong><small>{zhCN.compactWhenEmptyDescription}</small></div>
-                    <input className="switch" type="checkbox" disabled={saving || Boolean(view?.configReadOnly)} checked={draft.launcher.compactWhenEmpty} onChange={(event) => setDraft({ ...draft, launcher: { ...draft.launcher, compactWhenEmpty: event.target.checked } })} />
-                  </label>
-                  {isMac && (
-                    <label className="setting-row">
-                      <div><strong>{zhCN.showDockIcon}</strong><small>{zhCN.showDockIconDescription}</small></div>
-                      <input className="switch" type="checkbox" disabled={saving || Boolean(view?.configReadOnly)} checked={draft.launcher.showDockIcon} onChange={(event) => setDraft({ ...draft, launcher: { ...draft.launcher, showDockIcon: event.target.checked } })} />
-                    </label>
-                  )}
-                  <label className="setting-row">
-                    <div><strong>{zhCN.launcherWindowWidth}</strong><small>{zhCN.launcherWindowWidthDescription}</small></div>
-                    <PixelRangeControl
-                      value={draft.launcher.windowWidthPx ?? resolveLauncherTheme(draft.launcherTheme).windowWidthPx}
-                      label={zhCN.launcherWindowWidth}
-                      legalMinimum={visualBounds.launcher.windowWidthPx.min}
-                      legalMaximum={visualBounds.launcher.windowWidthPx.max}
-                      minimum={launcherWidthBounds.minimum}
-                      maximum={launcherWidthBounds.maximum}
-                      disabled={saving || Boolean(view?.configReadOnly)}
-                      onChange={(windowWidthPx) => setDraft({ ...draft, launcher: { ...draft.launcher, windowWidthPx } })}
-                    />
-                  </label>
-                  <label className="setting-row">
-                    <div><strong>{zhCN.launcherWindowHeight}</strong><small>{zhCN.launcherWindowHeightDescription}</small></div>
-                    <PixelRangeControl
-                      value={draft.launcher.windowHeightPx}
-                      label={zhCN.launcherWindowHeight}
-                      legalMinimum={visualBounds.launcher.windowHeightPx.min}
-                      legalMaximum={visualBounds.launcher.windowHeightPx.max}
-                      minimum={launcherHeightBounds.minimum}
-                      maximum={launcherHeightBounds.maximum}
-                      disabled={saving || Boolean(view?.configReadOnly)}
-                      onChange={(windowHeightPx) => setDraft({ ...draft, launcher: { ...draft.launcher, windowHeightPx } })}
-                    />
-                  </label>
-                  <label className="setting-row">
-                    <div><strong>{zhCN.launcherHorizontalOffset}</strong><small>{zhCN.launcherHorizontalOffsetDescription}</small></div>
-                    <PixelRangeControl
-                      value={draft.launcher.horizontalOffsetPx}
-                      label={zhCN.launcherHorizontalOffset}
-                      legalMinimum={visualBounds.launcher.horizontalOffsetPx.min}
-                      legalMaximum={visualBounds.launcher.horizontalOffsetPx.max}
-                      minimum={launcherHorizontalOffsetBounds.minimum}
-                      maximum={launcherHorizontalOffsetBounds.maximum}
-                      disabled={saving || Boolean(view?.configReadOnly)}
-                      onChange={(horizontalOffsetPx) => setDraft({ ...draft, launcher: { ...draft.launcher, horizontalOffsetPx } })}
-                    />
-                  </label>
-                  <label className="setting-row">
-                    <div><strong>{zhCN.launcherVerticalOffset}</strong><small>{zhCN.launcherVerticalOffsetDescription}</small></div>
-                    <PixelRangeControl
-                      value={draft.launcher.verticalOffsetPx}
-                      label={zhCN.launcherVerticalOffset}
-                      legalMinimum={visualBounds.launcher.verticalOffsetPx.min}
-                      legalMaximum={visualBounds.launcher.verticalOffsetPx.max}
-                      minimum={launcherVerticalOffsetBounds.minimum}
-                      maximum={launcherVerticalOffsetBounds.maximum}
-                      disabled={saving || Boolean(view?.configReadOnly)}
-                      onChange={(verticalOffsetPx) => setDraft({ ...draft, launcher: { ...draft.launcher, verticalOffsetPx } })}
-                    />
-                  </label>
-                  <label className="setting-row">
-                    <div><strong>{zhCN.emptyQueryDebounce}</strong><small>{zhCN.emptyQueryDebounceDescription}</small></div>
-                    <span className="millisecond-input">
-                      <input
-                        type="number"
-                        min={0}
-                        max={maximumQueryDebounceMs}
-                        step={1}
-                        disabled={saving || Boolean(view?.configReadOnly)}
-                        value={draft.launcher.emptyQueryDebounceMs}
-                        onChange={(event) => setDraft({
-                          ...draft,
-                          launcher: {
-                            ...draft.launcher,
-                            emptyQueryDebounceMs: queryDebounceFromInput(event.target.value),
-                          },
-                        })}
-                      />
-                      <span>{zhCN.milliseconds}</span>
-                    </span>
-                  </label>
-                  <label className="setting-row">
-                    <div><strong>{zhCN.nonEmptyQueryDebounce}</strong><small>{zhCN.nonEmptyQueryDebounceDescription}</small></div>
-                    <span className="millisecond-input">
-                      <input
-                        type="number"
-                        min={0}
-                        max={maximumQueryDebounceMs}
-                        step={1}
-                        disabled={saving || Boolean(view?.configReadOnly)}
-                        value={draft.launcher.nonEmptyQueryDebounceMs}
-                        onChange={(event) => setDraft({
-                          ...draft,
-                          launcher: {
-                            ...draft.launcher,
-                            nonEmptyQueryDebounceMs: queryDebounceFromInput(event.target.value),
-                          },
-                        })}
-                      />
-                      <span>{zhCN.milliseconds}</span>
-                    </span>
-                  </label>
                   {view && (
                     <div className="setting-row config-location-row">
                       <div>
@@ -1184,7 +640,7 @@ function Settings() {
                       <div className="config-location-control">
                         <code title={view.configFilePath}>{view.configFilePath}</code>
                         <span className="config-location-actions">
-                          <button className="secondary-button" type="button" onClick={() => void openConfigDirectory()}>{t.openConfigDirectory}</button>
+                          <button className="secondary-button" type="button" onClick={() => void openLocation()}>{t.openConfigDirectory}</button>
                           <button
                             className="secondary-button"
                             type="button"
@@ -1211,242 +667,126 @@ function Settings() {
                     <div><strong>{zhCN.trayIcon}</strong><small>{zhCN.trayIconDescription}</small></div>
                     <span className="setting-status">{zhCN.enabled}</span>
                   </div>
+                  </section>
                 </div>
               )}
 
-              {section === "search" && (
-                <div className="settings-card compact-card">
-                  <div className="setting-row">
-                    <div><strong>{zhCN.searchAndIndex}</strong><small>{t.searchDescription}</small></div>
-                    <button className="secondary-button" type="button" onClick={() => void rebuildIndex()}>{t.rebuildNow}</button>
-                  </div>
-                </div>
-              )}
+              {section === "search" && <SearchIndex />}
 
               {section === "configuration" && (
                 <div className="configuration-section">
                   <div className="configuration-toolbar">
                     {(category === "scripts" || category === "web") && <input type="search" className="command-filter" aria-label={ui.filterCommands} placeholder={ui.filterCommands} value={commandFilter} onChange={(event) => setCommandFilter(event.target.value)} />}
-                    {category === "scripts" && <button className="add-button" type="button" disabled={Boolean(view?.configReadOnly)} onClick={addScript}>＋ {t.addScript}</button>}
-                    {category === "web" && <button className="add-button" type="button" disabled={Boolean(view?.configReadOnly)} onClick={addWebSearch}>＋ {t.addWeb}</button>}
+                    {category === "scripts" && <button className="add-button" type="button" disabled={readOnly} onClick={() => addCommand("script")}>＋ {t.addScript}</button>}
+                    {category === "web" && <button className="add-button" type="button" disabled={readOnly} onClick={() => addCommand("web")}>＋ {t.addWeb}</button>}
                   </div>
 
                   <div className="configuration-workspace">
-                  <div className="configuration-list" aria-label={categoryCopy[category].title}>
-                    {category === "builtins" && (() => {
-                      const activeEditor = editor?.kind === "terminal" ? editor : null;
-                      const summary = activeEditor?.value ?? draft.launcher.terminal;
-                      const target = isWindows
-                        ? summary.windowsShell === "powerShell" ? zhCN.windowsPowerShell : zhCN.windowsCommandPrompt
-                        : isMac ? summary.macosTerminalApplication || zhCN.macosTerminalApplication : "Bash";
-                      return (
-                        <ConfigurationItem
-                              detailTarget={detailTarget}
-                          panelId="terminal-command-editor"
-                          open={Boolean(activeEditor)}
-                          enabled={summary.enabled}
-                          name={zhCN.terminalCommand}
-                          keyword=">"
-                          description={zhCN.terminalCommandDescription}
-                          badges={[t.builtinBadge, target]}
-                          onToggle={openTerminal}
-                          onEnabledChange={setTerminalEnabled}
-                          readOnly={Boolean(view?.configReadOnly)}
-                        >
-                          {activeEditor && (
-                            <>
-                              <div className="configuration-editor-header">
-                                <span>{draft.saveSettingsManually ? t.pageDraftHint : t.itemInstantHint}</span>
-                              </div>
-                              <div className="form-grid">
-                                {isWindows && (
-                                  <Field label={zhCN.windowsTerminalShell} wide>
-                                    <select value={activeEditor.value.windowsShell} onChange={(event) => setEditor({ ...activeEditor, value: { ...activeEditor.value, windowsShell: event.target.value as TerminalCommandConfig["windowsShell"] } })}>
-                                      <option value="powerShell">{zhCN.windowsPowerShell}</option>
-                                      <option value="commandPrompt">{zhCN.windowsCommandPrompt}</option>
-                                    </select>
-                                    <small className="form-help">{zhCN.windowsTerminalShellDescription}</small>
-                                  </Field>
-                                )}
-                                {isMac && (
-                                  <Field label={zhCN.macosTerminalApplication} wide>
-                                    <input type="text" maxLength={160} value={activeEditor.value.macosTerminalApplication} placeholder={zhCN.macosTerminalApplicationPlaceholder} onChange={(event) => setEditor({ ...activeEditor, value: { ...activeEditor.value, macosTerminalApplication: event.target.value } })} />
-                                    <small className="form-help">{zhCN.macosTerminalApplicationDescription}</small>
-                                  </Field>
-                                )}
-                                <Field label={t.executionSafety} wide><small className="form-help shell-result-warning">{t.terminalCommandWarning}</small></Field>
-                              </div>
-                              <EditorActions onCancel={cancelEditor} onDone={commitEditor} />
-                            </>
+                    <div className="configuration-list" aria-label={categoryCopy[category].title}>
+                      {!rows.length && <div className="configuration-empty">{commandFilter ? ui.noMatches : category === "scripts" ? t.emptyScripts : t.emptyWebSearches}</div>}
+                      {rows.map(item => <ConfigurationItem key={item.id}
+                        {...commandSummary(item, view, isMac, isWindows)}
+                        open={item === active} enabled={item.value.enabled} readOnly={readOnly}
+                        onToggle={() => openEditor(item)} onEnabledChange={enabled => toggleCommand(item, enabled)} />)}
+                    </div>
+                    <div className="configuration-detail" id="command-details" ref={detailTarget}>
+                      {!active ? <div className="editor-placeholder"><NavIcon name={category} /><p>{ui.selectCommand}</p></div> :
+                      <fieldset className="configuration-editor" key={active.kind + active.id} disabled={readOnly}>
+                        <div className="configuration-editor-header">
+                          <span>{draft.saveSettingsManually ? t.pageDraftHint : t.itemInstantHint}</span>
+                        </div>
+                        {active.kind === "terminal" && (
+                        <div className="form-grid">
+                          {isWindows && (
+                            <Field label={zhCN.windowsTerminalShell} wide>
+                              <select value={active.value.windowsShell} onChange={(event) => setEditor({ ...active, value: { ...active.value, windowsShell: event.target.value as TerminalCommandConfig["windowsShell"] } })}>
+                                <option value="powerShell">{zhCN.windowsPowerShell}</option>
+                                <option value="commandPrompt">{zhCN.windowsCommandPrompt}</option>
+                              </select>
+                              <small className="form-help">{zhCN.windowsTerminalShellDescription}</small>
+                            </Field>
                           )}
-                        </ConfigurationItem>
-                      );
-                    })()}
-
-                    {category === "scripts" && (
-                      <>
-                        {scriptItems.length === 0 && <div className="configuration-empty">{commandFilter ? ui.noMatches : t.emptyScripts}</div>}
-                        {scriptItems.map((command) => {
-                          const activeEditor = editor?.kind === "script" && editor.id === command.id ? editor : null;
-                          const summary = activeEditor?.value ?? command;
-                          return (
-                            <ConfigurationItem
-                              detailTarget={detailTarget}
-                              key={command.id}
-                              panelId={`script-editor-${command.id}`}
-                              open={Boolean(activeEditor)}
-                              enabled={summary.enabled}
-                              name={summary.name}
-                              keyword={summary.keyword}
-                              description={summary.description}
-                              badges={[runtimeLabels[summary.runtime], scriptResultActionLabels[summary.resultAction], summary.immediate ? `${summary.debounceMs} ms ${t.immediateBadge}` : t.enterBadge]}
-                              onToggle={() => openScript(command)}
-                              onEnabledChange={(enabled) => setScriptEnabled(command.id, enabled)}
-                              readOnly={Boolean(view?.configReadOnly)}
-                            >
-                              {activeEditor && (
-                                <>
-                                  <div className="configuration-editor-header">
-                                    <span>{draft.saveSettingsManually ? t.pageDraftHint : t.itemInstantHint}</span>
-                                  </div>
-                                  <div className="form-grid">
-                                    <Field label={t.name}><input required maxLength={80} value={activeEditor.value.name} onChange={(event) => setEditor({ ...activeEditor, value: { ...activeEditor.value, name: event.target.value } })} /></Field>
-                                    <Field label={t.keyword}><input required value={activeEditor.value.keyword} onChange={(event) => setEditor({ ...activeEditor, value: { ...activeEditor.value, keyword: event.target.value } })} /></Field>
-                                    <Field label={t.description} wide><textarea maxLength={200} value={activeEditor.value.description} placeholder={t.descriptionPlaceholder} onChange={(event) => setEditor({ ...activeEditor, value: { ...activeEditor.value, description: event.target.value } })} /></Field>
-                                    <Field label={t.aliases}><AliasesInput key={`script-aliases-${activeEditor.id}`} value={activeEditor.value.aliases} onChange={(aliases) => setEditor({ ...activeEditor, value: { ...activeEditor.value, aliases } })} /></Field>
-                                    <Field label={t.runtime}><select value={activeEditor.value.runtime} onChange={(event) => setEditor({ ...activeEditor, value: { ...activeEditor.value, runtime: event.target.value as ScriptRuntime } })}><option value="python">Python</option><option value="powerShell">PowerShell</option><option value="bash">Bash</option><option value="executable">Executable</option></select></Field>
-                                    <div className="form-field wide">
-                                      <span id={`script-path-label-${activeEditor.id}`}>{t.scriptPath}</span>
-                                      <div className="script-path-row">
-                                        <input required aria-labelledby={`script-path-label-${activeEditor.id}`} value={activeEditor.value.scriptPath} onChange={(event) => setEditor({ ...activeEditor, value: { ...activeEditor.value, scriptPath: event.target.value } })} placeholder={ui.scriptPathPlaceholder} />
-                                        <button className="secondary-button reveal-script-button" type="button" disabled={!activeEditor.value.scriptPath.trim()} onClick={() => void revealScript(activeEditor.value.scriptPath)}>{t.revealScript}</button>
-                                      </div>
-                                    </div>
-                                  </div>
-                                  <details className="script-advanced" open key={activeEditor.id}><summary>{ui.advanced}</summary><div className="form-grid">
-                                    <CommandIconField key={`script-icon-${activeEditor.id}`} value={activeEditor.value.iconDataUrl} disabled={Boolean(view?.configReadOnly)} onChange={(iconDataUrl) => setEditor({ ...activeEditor, value: { ...activeEditor.value, iconDataUrl } })} />
-                                    <Field label={t.inputHint} wide><input maxLength={160} value={activeEditor.value.inputHint} placeholder={t.scriptInputHintPlaceholder} onChange={(event) => setEditor({ ...activeEditor, value: { ...activeEditor.value, inputHint: event.target.value } })} /></Field>
-                                    <Field label={t.scriptResultAction} wide>
-                                      <select value={activeEditor.value.resultAction} onChange={(event) => setEditor({ ...activeEditor, value: { ...activeEditor.value, resultAction: event.target.value as ScriptResultAction } })}>
-                                        <option value="copy">{t.copyScriptResult}</option>
-                                        <option value="executeShell">{t.executeShellResult}</option>
-                                      </select>
-                                      {activeEditor.value.resultAction === "executeShell" && <small className="form-help shell-result-warning">{t.executeShellResultWarning}</small>}
-                                    </Field>
-                                    <Field label={t.timeout}><input type="number" min={100} max={60000} value={activeEditor.value.timeoutMs} onChange={(event) => setEditor({ ...activeEditor, value: { ...activeEditor.value, timeoutMs: Number(event.target.value) } })} /></Field>
-                                    <Field label={t.executionMode}><select value={activeEditor.value.immediate ? "immediate" : "enter"} onChange={(event) => setEditor({ ...activeEditor, value: { ...activeEditor.value, immediate: event.target.value === "immediate" } })}><option value="enter">{t.enterMode}</option><option value="immediate">{t.immediateMode}</option></select></Field>
-                                    {activeEditor.value.immediate && <Field label={t.debounce}><input type="number" min={20} max={60000} value={activeEditor.value.debounceMs} onChange={(event) => setEditor({ ...activeEditor, value: { ...activeEditor.value, debounceMs: Number(event.target.value) } })} /></Field>}
-                                  </div></details>
-                                  <EditorActions onRemove={() => removeScript(activeEditor.value)} onCancel={cancelEditor} onDone={commitEditor} />
-                                </>
-                              )}
-                            </ConfigurationItem>
-                          );
-                        })}
-                      </>
-                    )}
-
-                    {category === "web" && (
-                      <>
-                        {webItems.length === 0 && <div className="configuration-empty">{commandFilter ? ui.noMatches : t.emptyWebSearches}</div>}
-                        {webItems.map((search) => {
-                          const activeEditor = editor?.kind === "web" && editor.id === search.id ? editor : null;
-                          const summary = activeEditor?.value ?? search;
-                          return (
-                            <ConfigurationItem
-                              detailTarget={detailTarget}
-                              key={search.id}
-                              panelId={`web-editor-${search.id}`}
-                              open={Boolean(activeEditor)}
-                              enabled={summary.enabled}
-                              name={summary.name}
-                              keyword={summary.keyword}
-                              description={summary.description}
-                              badges={[t.browserBadge]}
-                              onToggle={() => openWebSearch(search)}
-                              onEnabledChange={(enabled) => setWebSearchEnabled(search.id, enabled)}
-                              readOnly={Boolean(view?.configReadOnly)}
-                            >
-                              {activeEditor && (
-                                <>
-                                  <div className="configuration-editor-header">
-                                    <span>{draft.saveSettingsManually ? t.pageDraftHint : t.itemInstantHint}</span>
-                                  </div>
-                                  <div className="form-grid">
-                                    <Field label={t.name}><input required maxLength={80} value={activeEditor.value.name} onChange={(event) => setEditor({ ...activeEditor, value: { ...activeEditor.value, name: event.target.value } })} /></Field>
-                                    <Field label={t.keyword}><input required value={activeEditor.value.keyword} onChange={(event) => setEditor({ ...activeEditor, value: { ...activeEditor.value, keyword: event.target.value } })} /></Field>
-                                    <Field label={t.description} wide><textarea maxLength={200} value={activeEditor.value.description} placeholder={t.descriptionPlaceholder} onChange={(event) => setEditor({ ...activeEditor, value: { ...activeEditor.value, description: event.target.value } })} /></Field>
-                                    <CommandIconField key={`web-icon-${activeEditor.id}`} value={activeEditor.value.iconDataUrl} disabled={Boolean(view?.configReadOnly)} onChange={(iconDataUrl) => setEditor({ ...activeEditor, value: { ...activeEditor.value, iconDataUrl } })} />
-                                    <Field label={t.inputHint} wide><input maxLength={160} value={activeEditor.value.inputHint} placeholder={t.webInputHintPlaceholder} onChange={(event) => setEditor({ ...activeEditor, value: { ...activeEditor.value, inputHint: event.target.value } })} /></Field>
-                                    <Field label={t.aliases}><AliasesInput key={`web-aliases-${activeEditor.id}`} value={activeEditor.value.aliases} onChange={(aliases) => setEditor({ ...activeEditor, value: { ...activeEditor.value, aliases } })} /></Field>
-                                    <Field label={t.urlTemplate} wide><input required value={activeEditor.value.urlTemplate} onChange={(event) => setEditor({ ...activeEditor, value: { ...activeEditor.value, urlTemplate: event.target.value } })} /></Field>
-                                  </div>
-                                  <EditorActions onRemove={() => removeWebSearch(activeEditor.value)} onCancel={cancelEditor} onDone={commitEditor} />
-                                </>
-                              )}
-                            </ConfigurationItem>
-                          );
-                        })}
-                      </>
-                    )}
-
-                    {category === "services" && (() => {
-                      const activeEditor = editor?.kind === "translation" ? editor : null;
-                      const summary = activeEditor?.value ?? draft.translation;
-                      const providerLabel = translationProviderLabels[summary.provider];
-                      const credentialConfigured = view?.translationCredentialStatus[summary.provider] ?? false;
-                      return (
-                        <ConfigurationItem
-                              detailTarget={detailTarget}
-                          panelId="translation-editor"
-                          open={Boolean(activeEditor)}
-                          enabled={summary.enabled}
-                          name={t.translation}
-                          keyword={summary.keyword}
-                          description={summary.description}
-                          badges={[providerLabel, credentialConfigured ? t.credentialsConfiguredBadge : t.credentialsMissingBadge]}
-                          onToggle={openTranslation}
-                          onEnabledChange={setTranslationEnabled}
-                          readOnly={Boolean(view?.configReadOnly)}
-                        >
-                          {activeEditor && (
-                            <>
-                              <div className="configuration-editor-header">
-                                <span>{draft.saveSettingsManually ? t.pageDraftHint : t.itemInstantHint}</span>
-                              </div>
-                              <div className="form-grid">
-                                <Field label={t.keyword}><input required value={activeEditor.value.keyword} onChange={(event) => setEditor({ ...activeEditor, value: { ...activeEditor.value, keyword: event.target.value } })} /></Field>
-                                <Field label={t.translationProvider}><select value={activeEditor.value.provider} onChange={(event) => {
-                                  const provider = event.target.value as TranslationProvider;
-                                  resetTranslationCredentialDrafts();
-                                  setEditor({ ...activeEditor, value: { ...activeEditor.value, provider } });
-                                }}><option value="microsoft">{t.microsoftProvider}</option><option value="google">{t.googleProvider}</option><option value="youdao">{t.youdaoProvider}</option></select></Field>
-                                <Field label={t.description} wide><textarea maxLength={200} value={activeEditor.value.description} placeholder={t.descriptionPlaceholder} onChange={(event) => setEditor({ ...activeEditor, value: { ...activeEditor.value, description: event.target.value } })} /></Field>
-                                <Field label={t.aliases}><AliasesInput key="translation-aliases" value={activeEditor.value.aliases} onChange={(aliases) => setEditor({ ...activeEditor, value: { ...activeEditor.value, aliases } })} /></Field>
-                                {activeEditor.value.provider === "microsoft" && <Field label={t.region}><input value={activeEditor.value.region} onChange={(event) => setEditor({ ...activeEditor, value: { ...activeEditor.value, region: event.target.value } })} placeholder="eastasia" /></Field>}
-                                <Field label={t.defaultTarget}><input value={activeEditor.value.defaultTargetLanguage} onChange={(event) => setEditor({ ...activeEditor, value: { ...activeEditor.value, defaultTargetLanguage: event.target.value } })} /></Field>
-                                <Field label={t.chineseTarget}><input value={activeEditor.value.chineseTargetLanguage} onChange={(event) => setEditor({ ...activeEditor, value: { ...activeEditor.value, chineseTargetLanguage: event.target.value } })} /></Field>
-                                {activeEditor.value.provider === "youdao" ? (
-                                  <>
-                                    <Field label={t.youdaoAppKey}><input type="password" data-independent-config disabled={Boolean(view?.configReadOnly)} value={youdaoAppKey} onChange={(event) => setYoudaoAppKey(event.target.value)} placeholder={t.youdaoAppKeyPlaceholder} /></Field>
-                                    <Field label={t.youdaoAppSecret}><input type="password" data-independent-config disabled={Boolean(view?.configReadOnly)} value={youdaoAppSecret} onChange={(event) => setYoudaoAppSecret(event.target.value)} placeholder={t.youdaoAppSecretPlaceholder} /></Field>
-                                    <Field label={t.translationCredentials} wide><div className="credential-status-row" data-independent-config><small className={credentialConfigured ? "credential-ok" : "credential-missing"}>{credentialConfigured ? t.credentialsConfigured : t.credentialsMissing}</small><div className="credential-actions"><button className="secondary-button" type="button" disabled={Boolean(view?.configReadOnly) || !youdaoAppKey.trim() || !youdaoAppSecret.trim()} onClick={() => void saveTranslationCredentials("youdao")}>{t.saveCredentials}</button><button className="danger-button" type="button" disabled={Boolean(view?.configReadOnly) || !credentialConfigured} onClick={() => void clearTranslationCredentials("youdao")}>{t.clearCredentials}</button></div></div></Field>
-                                  </>
-                                ) : (
-                                  <Field label={activeEditor.value.provider === "microsoft" ? t.microsoftApiKey : t.googleApiKey} wide><div className="credential-row" data-independent-config><input type="password" disabled={Boolean(view?.configReadOnly)} value={apiKey} onChange={(event) => setApiKey(event.target.value)} placeholder={t.apiKeyPlaceholder} /><button className="secondary-button" type="button" disabled={Boolean(view?.configReadOnly) || !apiKey.trim()} onClick={() => void saveTranslationCredentials(activeEditor.value.provider)}>{t.saveCredentials}</button><button className="danger-button" type="button" disabled={Boolean(view?.configReadOnly) || !credentialConfigured} onClick={() => void clearTranslationCredentials(activeEditor.value.provider)}>{t.clearCredentials}</button></div><small className={credentialConfigured ? "credential-ok" : "credential-missing"}>{credentialConfigured ? t.credentialsConfigured : t.credentialsMissing}</small></Field>
-                                )}
-                                <Field label={t.providerLanguageHint} wide><small className="form-help">{activeEditor.value.provider === "youdao" ? t.youdaoLanguageHint : t.commonLanguageHint}</small></Field>
-                              </div>
-                              <EditorActions onCancel={cancelEditor} onDone={commitEditor} />
-                            </>
+                          {isMac && (
+                            <Field label={zhCN.macosTerminalApplication} wide>
+                              <input type="text" maxLength={160} value={active.value.macosTerminalApplication} placeholder={zhCN.macosTerminalApplicationPlaceholder} onChange={(event) => setEditor({ ...active, value: { ...active.value, macosTerminalApplication: event.target.value } })} />
+                              <small className="form-help">{zhCN.macosTerminalApplicationDescription}</small>
+                            </Field>
                           )}
-                        </ConfigurationItem>
-                      );
-                    })()}
-                  </div>
-                  <div className="configuration-detail" ref={setDetailTarget}>
-                    {!visibleEditor && <div className="editor-placeholder"><NavIcon name={category} /><p>{ui.selectCommand}</p></div>}
-                  </div>
+                          <Field label={t.executionSafety} wide><small className="form-help shell-result-warning">{t.terminalCommandWarning}</small></Field>
+                        </div>
+                        )}
+                        {active.kind === "script" && <>
+                        <div className="form-grid">
+                          <Field label={t.name}><input required maxLength={80} value={active.value.name} onChange={(event) => setEditor({ ...active, value: { ...active.value, name: event.target.value } })} /></Field>
+                          <Field label={t.keyword}><input required value={active.value.keyword} onChange={(event) => setEditor({ ...active, value: { ...active.value, keyword: event.target.value } })} /></Field>
+                          <Field label={t.description} wide><textarea maxLength={200} value={active.value.description} placeholder={t.descriptionPlaceholder} onChange={(event) => setEditor({ ...active, value: { ...active.value, description: event.target.value } })} /></Field>
+                          <Field label={t.aliases}><AliasesInput key={`script-aliases-${active.id}`} value={active.value.aliases} onChange={(aliases) => setEditor({ ...active, value: { ...active.value, aliases } })} /></Field>
+                          <Field label={t.runtime}><select value={active.value.runtime} onChange={(event) => setEditor({ ...active, value: { ...active.value, runtime: event.target.value as ScriptRuntime } })}><option value="python">Python</option><option value="powerShell">PowerShell</option><option value="bash">Bash</option><option value="executable">Executable</option></select></Field>
+                          <div className="form-field wide">
+                            <span id={`script-path-label-${active.id}`}>{t.scriptPath}</span>
+                            <div className="script-path-row">
+                              <input required aria-labelledby={`script-path-label-${active.id}`} value={active.value.scriptPath} onChange={(event) => setEditor({ ...active, value: { ...active.value, scriptPath: event.target.value } })} placeholder={ui.scriptPathPlaceholder} />
+                              <button className="secondary-button reveal-script-button" type="button" disabled={!active.value.scriptPath.trim()} onClick={() => void openLocation(active.value.scriptPath)}>{t.revealScript}</button>
+                            </div>
+                          </div>
+                        </div>
+                        <details className="script-advanced" open key={active.id}><summary>{ui.advanced}</summary><div className="form-grid">
+                          <CommandIconField key={`script-icon-${active.id}`} value={active.value.iconDataUrl} disabled={readOnly} onChange={setCommandIcon} />
+                          <Field label={t.inputHint} wide><input maxLength={160} value={active.value.inputHint} placeholder={t.scriptInputHintPlaceholder} onChange={(event) => setEditor({ ...active, value: { ...active.value, inputHint: event.target.value } })} /></Field>
+                          <Field label={t.scriptResultAction} wide>
+                            <select value={active.value.resultAction} onChange={(event) => setEditor({ ...active, value: { ...active.value, resultAction: event.target.value as ScriptResultAction } })}>
+                              <option value="copy">{t.copyScriptResult}</option>
+                              <option value="executeShell">{t.executeShellResult}</option>
+                            </select>
+                            {active.value.resultAction === "executeShell" && <small className="form-help shell-result-warning">{t.executeShellResultWarning}</small>}
+                          </Field>
+                          <Field label={t.timeout}><input type="number" min={100} max={60000} value={active.value.timeoutMs} onChange={(event) => setEditor({ ...active, value: { ...active.value, timeoutMs: Number(event.target.value) } })} /></Field>
+                          <Field label={t.executionMode}><select value={active.value.immediate ? "immediate" : "enter"} onChange={(event) => setEditor({ ...active, value: { ...active.value, immediate: event.target.value === "immediate" } })}><option value="enter">{t.enterMode}</option><option value="immediate">{t.immediateMode}</option></select></Field>
+                          {active.value.immediate && <Field label={t.debounce}><input type="number" min={20} max={60000} value={active.value.debounceMs} onChange={(event) => setEditor({ ...active, value: { ...active.value, debounceMs: Number(event.target.value) } })} /></Field>}
+                        </div></details>
+                        </>}
+                        {active.kind === "web" && (
+                        <div className="form-grid">
+                          <Field label={t.name}><input required maxLength={80} value={active.value.name} onChange={(event) => setEditor({ ...active, value: { ...active.value, name: event.target.value } })} /></Field>
+                          <Field label={t.keyword}><input required value={active.value.keyword} onChange={(event) => setEditor({ ...active, value: { ...active.value, keyword: event.target.value } })} /></Field>
+                          <Field label={t.description} wide><textarea maxLength={200} value={active.value.description} placeholder={t.descriptionPlaceholder} onChange={(event) => setEditor({ ...active, value: { ...active.value, description: event.target.value } })} /></Field>
+                          <CommandIconField key={`web-icon-${active.id}`} value={active.value.iconDataUrl} disabled={readOnly} onChange={setCommandIcon} />
+                          <Field label={t.inputHint} wide><input maxLength={160} value={active.value.inputHint} placeholder={t.webInputHintPlaceholder} onChange={(event) => setEditor({ ...active, value: { ...active.value, inputHint: event.target.value } })} /></Field>
+                          <Field label={t.aliases}><AliasesInput key={`web-aliases-${active.id}`} value={active.value.aliases} onChange={(aliases) => setEditor({ ...active, value: { ...active.value, aliases } })} /></Field>
+                          <Field label={t.urlTemplate} wide><input required value={active.value.urlTemplate} onChange={(event) => setEditor({ ...active, value: { ...active.value, urlTemplate: event.target.value } })} /></Field>
+                        </div>
+                        )}
+                        {active.kind === "translation" && (
+                        <div className="form-grid">
+                          <Field label={t.keyword}><input required value={active.value.keyword} onChange={(event) => setEditor({ ...active, value: { ...active.value, keyword: event.target.value } })} /></Field>
+                          <Field label={t.translationProvider}><select value={active.value.provider} onChange={(event) => {
+                            const provider = event.target.value as TranslationProvider;
+                            resetTranslationCredentialDrafts();
+                            setEditor({ ...active, value: { ...active.value, provider } });
+                          }}><option value="microsoft">{t.microsoftProvider}</option><option value="google">{t.googleProvider}</option><option value="youdao">{t.youdaoProvider}</option></select></Field>
+                          <Field label={t.description} wide><textarea maxLength={200} value={active.value.description} placeholder={t.descriptionPlaceholder} onChange={(event) => setEditor({ ...active, value: { ...active.value, description: event.target.value } })} /></Field>
+                          <Field label={t.aliases}><AliasesInput key="translation-aliases" value={active.value.aliases} onChange={(aliases) => setEditor({ ...active, value: { ...active.value, aliases } })} /></Field>
+                          {active.value.provider === "microsoft" && <Field label={t.region}><input value={active.value.region} onChange={(event) => setEditor({ ...active, value: { ...active.value, region: event.target.value } })} placeholder="eastasia" /></Field>}
+                          <Field label={t.defaultTarget}><input value={active.value.defaultTargetLanguage} onChange={(event) => setEditor({ ...active, value: { ...active.value, defaultTargetLanguage: event.target.value } })} /></Field>
+                          <Field label={t.chineseTarget}><input value={active.value.chineseTargetLanguage} onChange={(event) => setEditor({ ...active, value: { ...active.value, chineseTargetLanguage: event.target.value } })} /></Field>
+                          {active.value.provider === "youdao" ? (
+                            <>
+                              <Field label={t.youdaoAppKey}><input type="password" data-independent-config disabled={readOnly} value={youdaoAppKey} onChange={(event) => setYoudaoAppKey(event.target.value)} placeholder={t.youdaoAppKeyPlaceholder} /></Field>
+                              <Field label={t.youdaoAppSecret}><input type="password" data-independent-config disabled={readOnly} value={youdaoAppSecret} onChange={(event) => setYoudaoAppSecret(event.target.value)} placeholder={t.youdaoAppSecretPlaceholder} /></Field>
+                              <Field label={t.translationCredentials} wide><div className="credential-status-row" data-independent-config><small className={credentialConfigured ? "credential-ok" : "credential-missing"}>{credentialConfigured ? t.credentialsConfigured : t.credentialsMissing}</small><div className="credential-actions"><button className="secondary-button" type="button" disabled={readOnly || !youdaoAppKey.trim() || !youdaoAppSecret.trim()} onClick={() => void updateCredentials("youdao")}>{t.saveCredentials}</button><button className="danger-button" type="button" disabled={readOnly || !credentialConfigured} onClick={() => void updateCredentials("youdao", true)}>{t.clearCredentials}</button></div></div></Field>
+                            </>
+                          ) : (
+                            <Field label={active.value.provider === "microsoft" ? t.microsoftApiKey : t.googleApiKey} wide><div className="credential-row" data-independent-config><input type="password" disabled={readOnly} value={apiKey} onChange={(event) => setApiKey(event.target.value)} placeholder={t.apiKeyPlaceholder} /><button className="secondary-button" type="button" disabled={readOnly || !apiKey.trim()} onClick={() => void updateCredentials(active.value.provider)}>{t.saveCredentials}</button><button className="danger-button" type="button" disabled={readOnly || !credentialConfigured} onClick={() => void updateCredentials(active.value.provider, true)}>{t.clearCredentials}</button></div><small className={credentialConfigured ? "credential-ok" : "credential-missing"}>{credentialConfigured ? t.credentialsConfigured : t.credentialsMissing}</small></Field>
+                          )}
+                          <Field label={t.providerLanguageHint} wide><small className="form-help">{active.value.provider === "youdao" ? t.youdaoLanguageHint : t.commonLanguageHint}</small></Field>
+                        </div>
+                        )}
+                        <EditorActions onCancel={cancelEditor} onDone={commitEditor}
+                          onRemove={!removable ? undefined : () => setPendingRemoval({
+                            kind: removable.kind, id: removable.id, name: removable.value.name || t.unnamed,
+                          })} />
+                      </fieldset>}
+                    </div>
                   </div>
                   <p className="configuration-hint">{draft.saveSettingsManually ? t.configurationHint : t.configurationHintInstant}</p>
                 </div>
@@ -1456,12 +796,12 @@ function Settings() {
                 <AppearanceEditor
                   persistedThemes={view?.config ?? draft}
                   onDirtyChange={setAppearanceDirty}
-                  resetToken={appearanceResetToken}
+                  key={appearanceResetToken}
                   launcherTheme={draft.launcherTheme}
                   settingsTheme={draft.settingsTheme}
                   onChange={updateAppearanceThemes}
                   saveSettingsManually={draft.saveSettingsManually}
-                  readOnly={Boolean(view?.configReadOnly)}
+                  readOnly={readOnly}
                   saving={saving || autoSaving}
                 />
               </div>
@@ -1475,10 +815,10 @@ function Settings() {
           </div>
           <footer className="settings-footer">
             {appearanceDirty && section !== "appearance" && <button type="button" className="draft-return" onClick={() => changeSection("appearance")}>{ui.returnToAppearance}</button>}
-            {editorDirty && editor && (section !== "configuration" || !visibleEditor) && <button type="button" className="draft-return" onClick={() => changeCategory(editor.kind === "script" ? "scripts" : editor.kind === "web" ? "web" : editor.kind === "terminal" ? "builtins" : "services")}>{ui.returnToEditor.replace("{name}", editor.kind === "script" || editor.kind === "web" ? editor.value.name || t.unnamed : editor.kind === "terminal" ? zhCN.terminalCommand : t.translation)}</button>}
-            <span className="settings-save-state" role="status">{view?.configReadOnly ? ui.readOnly : appearanceDirty ? ui.appearanceUnsaved : credentialsDirty ? ui.credentialsUnsaved : editorDirty ? ui.editorUnsaved : configDirty ? ui.unsaved : ui.saved}</span>
+            {editorDirty && editor && (section !== "configuration" || !active) && <button type="button" className="draft-return" onClick={() => changeCategory(editorCategories[editor.kind])}>{ui.returnToEditor.replace("{name}", editor.kind === "script" || editor.kind === "web" ? editor.value.name || t.unnamed : editor.kind === "terminal" ? zhCN.terminalCommand : t.translation)}</button>}
+            <span className="settings-save-state" data-dirty={hasUnsaved} role="status">{view?.configReadOnly ? ui.readOnly : appearanceDirty ? ui.appearanceUnsaved : credentialsDirty ? ui.credentialsUnsaved : editorDirty ? ui.editorUnsaved : configDirty ? ui.unsaved : ui.saved}</span>
             <div className="settings-actions">
-              {(status || autoSaving) && <span className="saved-indicator visible">{autoSaving ? t.savingAutomatically : status}</span>}
+              {(status || autoSaving) && <span className="saved-indicator">{autoSaving ? t.savingAutomatically : status}</span>}
               {draft && (
                 <label className="settings-save-mode">
                   <span><strong>{t.unifiedSave}</strong><small>{draft.saveSettingsManually ? t.unifiedSaveManual : t.unifiedSaveInstant}</small></span>
@@ -1498,8 +838,8 @@ function Settings() {
                   {saving ? t.saving : t.save}
                 </button>
               )}
-              {draft && !draft.saveSettingsManually && autoSaveNeedsRetry && (
-                <button className="secondary-button" type="button" disabled={saving || autoSaving || view?.configReadOnly} onClick={() => queueAutoSave(draft)}>
+              {draft && !draft.saveSettingsManually && draft === failedDraft && (
+                <button className="secondary-button" type="button" disabled={saving || autoSaving || view?.configReadOnly} onClick={() => setFailedDraft(null)}>
                   {t.retrySave}
                 </button>
               )}
@@ -1518,6 +858,39 @@ function Settings() {
   );
 }
 
+function SearchIndex() {
+  const [index, setIndex] = useState<{ indexing: boolean; indexedFileCount: number }>();
+  const [error, setError] = useState("");
+  const [rebuild, setRebuild] = useState(false);
+  useEffect(() => {
+    let active = true;
+    let timer: number;
+    async function refresh(start = false) {
+      try {
+        const result = await invoke<NonNullable<typeof index>>(start ? "rebuild_file_index" : "get_index_status");
+        if (!active) return;
+        setIndex(result);
+        setError("");
+        if (start) setRebuild(false);
+        else if (result.indexing) timer = window.setTimeout(refresh, 1000);
+      } catch (reason) {
+        if (active) { setError(String(reason)); setRebuild(false); }
+      }
+    }
+    void refresh(rebuild);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [rebuild]);
+  return <section className="settings-group">
+    <div className="setting-row">
+      <div><strong>{ui.localIndex}</strong><small role="status">{index?.indexing || rebuild ? zhCN.indexing
+        : index ? ui.fileCount.replace("{count}", index.indexedFileCount.toLocaleString()) : zhCN.loading}</small>
+        {error && <small role="alert">{error}</small>}
+      </div>
+      <button className="secondary-button" type="button" disabled={rebuild || index?.indexing} onClick={() => setRebuild(true)}>{t.rebuildNow}</button>
+    </div>
+  </section>;
+}
+
 function NavIcon({ name }: { name: string }) {
   const paths: Record<string, string> = {
     general: "M4 7h16M4 17h16M8 4v6M16 14v6",
@@ -1531,22 +904,58 @@ function NavIcon({ name }: { name: string }) {
   return <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d={paths[name] ?? paths.general} /></svg>;
 }
 
-function ConfigurationItem({
-  detailTarget,
-  panelId,
-  open,
-  enabled,
-  name,
-  keyword,
-  description,
-  badges,
-  onToggle,
-  onEnabledChange,
-  readOnly,
-  children,
-}: {
-  detailTarget: HTMLDivElement | null;
-  panelId: string;
+const editorCategories: Record<EditorState["kind"], ConfigurationCategory> = {
+  terminal: "builtins", translation: "services", script: "scripts", web: "web",
+};
+
+function commandRows(config: AppConfig, category: ConfigurationCategory, active: EditorState | null, filter: string) {
+  const items: EditorState[] = [];
+  switch (category) {
+    case "builtins": {
+      const value = config.launcher.terminal;
+      items.push({ kind: "terminal", id: "terminal", original: value, value });
+      break;
+    }
+    case "services": {
+      const value = config.translation;
+      items.push({ kind: "translation", id: "translation", original: value, value });
+      break;
+    }
+    case "scripts":
+      for (const value of config.scriptCommands) items.push({ kind: "script", id: value.id, original: value, value });
+      break;
+    case "web":
+      for (const value of config.webSearches) items.push({ kind: "web", id: value.id, original: value, value });
+  }
+  if (active && !active.original) items.unshift(active);
+  const query = filter.trim().toLocaleLowerCase();
+  return items.map(item => item.id === active?.id ? active : item).filter(({value, id}) =>
+    !query || id === active?.id || !("name" in value) ||
+    [value.name, value.keyword, value.description, ...value.aliases].some(text => text.toLocaleLowerCase().includes(query)));
+}
+
+function commandSummary(item: EditorState, view: AppConfigView | null, isMac: boolean, isWindows: boolean) {
+  switch (item.kind) {
+    case "terminal": {
+      const target = isWindows
+        ? item.value.windowsShell === "powerShell" ? zhCN.windowsPowerShell : zhCN.windowsCommandPrompt
+        : isMac ? item.value.macosTerminalApplication || zhCN.macosTerminalApplication : "Bash";
+      return { name: zhCN.terminalCommand, keyword: ">", description: zhCN.terminalCommandDescription, badges: [t.builtinBadge, target] };
+    }
+    case "translation": {
+      const { provider, keyword, description } = item.value;
+      const status = view?.translationCredentialStatus[provider] ? t.credentialsConfiguredBadge : t.credentialsMissingBadge;
+      return { name: t.translation, keyword, description, badges: [translationProviderLabels[provider], status] };
+    }
+    case "script": {
+      const { runtime, resultAction, immediate, debounceMs } = item.value;
+      return { ...item.value, badges: [runtimeLabels[runtime], scriptResultActionLabels[resultAction], immediate ? debounceMs + " ms " + t.immediateBadge : t.enterBadge] };
+    }
+    case "web": return { ...item.value, badges: [t.browserBadge] };
+  }
+}
+
+function ConfigurationItem({ open, enabled, name, keyword, description, badges, onToggle, onEnabledChange, readOnly }: {
   open: boolean;
   enabled: boolean;
   name: string;
@@ -1556,13 +965,11 @@ function ConfigurationItem({
   onToggle: () => void;
   onEnabledChange: (enabled: boolean) => void;
   readOnly: boolean;
-  children: React.ReactNode;
 }) {
   return (
     <article className={`configuration-item ${open ? "open" : ""} ${enabled ? "" : "disabled"}`}>
       <div className="configuration-summary">
-        <button className="configuration-summary-main" type="button" aria-expanded={open} aria-controls={panelId} onClick={onToggle}>
-          <span className={`configuration-status-dot ${enabled ? "" : "off"}`} aria-hidden="true" />
+        <button className="configuration-summary-main" type="button" aria-expanded={open} aria-controls="command-details" onClick={onToggle}>
           <span className="configuration-summary-copy">
             <span className="configuration-title-line"><strong>{name || t.unnamed}</strong><code>{keyword || "—"}</code></span>
             <span className={`configuration-description ${description ? "" : "empty"}`}>{description || t.noDescription}</span>
@@ -1571,19 +978,14 @@ function ConfigurationItem({
         </button>
         <label className="configuration-enable-switch">
           <input
-            type="checkbox"
+            className="switch" type="checkbox"
             checked={enabled}
             disabled={readOnly}
             aria-label={(enabled ? t.disableItem : t.enableItem).replace("{name}", name || t.unnamed)}
             onChange={(event) => onEnabledChange(event.target.checked)}
           />
-          <span aria-hidden="true" />
         </label>
-        <button className="configuration-chevron-button" type="button" aria-expanded={open} aria-controls={panelId} aria-label={open ? t.collapseItem : t.expandItem} onClick={onToggle}>
-          <span className="configuration-chevron" aria-hidden="true">⌄</span>
-        </button>
       </div>
-      {open && detailTarget && createPortal(<fieldset disabled={readOnly} className="configuration-editor" id={panelId}>{children}</fieldset>, detailTarget)}
     </article>
   );
 }
@@ -1614,31 +1016,20 @@ function CommandIconField({
     requestRef.current += 1;
   }, []);
 
-  const loadIcon = (file: File) => {
+  const loadIcon = async (file: File) => {
     const request = ++requestRef.current;
     setNotice("");
     if (!/^image\/(?:png|jpeg|webp)$/.test(file.type) || file.size > 256 * 1024) {
       setNotice(t.commandIconInvalid);
       return;
     }
-    const reader = new FileReader();
-    reader.onload = async () => {
-      if (requestRef.current !== request) return;
-      const dataUrl = String(reader.result);
-      try {
-        await validateCommandIconImageDataUrl(dataUrl);
-      } catch {
-        if (requestRef.current === request) setNotice(t.commandIconInvalid);
-        return;
-      }
-      if (requestRef.current !== request) return;
-      onChange(dataUrl);
-      setNotice("");
-    };
-    reader.onerror = () => {
-      if (requestRef.current === request) setNotice(t.commandIconReadFailed);
-    };
-    reader.readAsDataURL(file);
+    try {
+      const url = await readDataUrl(file);
+      await validateCommandIconImageDataUrl(url);
+      if (request === requestRef.current) onChange(url);
+    } catch (error) {
+      if (request === requestRef.current) setNotice(error instanceof DOMException ? t.commandIconReadFailed : t.commandIconInvalid);
+    }
   };
 
   return (

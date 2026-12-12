@@ -6,13 +6,15 @@ use std::{
     sync::{Arc, Mutex, RwLock},
 };
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use image::{GenericImageView, ImageFormat, ImageReader, Limits};
 use serde::{de::Error as _, Deserialize, Deserializer, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::{autostart, dock, hotkey, launcher::LauncherState, web_search};
 
-const CONFIG_VERSION: u32 = 20;
+// v21 introduces a launcher-only preset ID unknown to v20 binaries.
+const CONFIG_VERSION: u32 = 21;
 const CONFIG_FILE_NAME: &str = "config.json";
 const CONFIG_LOCATION_FILE_NAME: &str = "config-location.json";
 const CONFIG_LOCATION_VERSION: u32 = 1;
@@ -599,8 +601,8 @@ fn missing_custom_accent_color() -> String {
 impl Default for LauncherThemeConfig {
     fn default() -> Self {
         Self {
-            theme: default_builtin_theme(),
-            accent_color: default_accent_color(),
+            theme: "simple".into(),
+            accent_color: "#707070".into(),
             custom_themes: Vec::new(),
         }
     }
@@ -610,7 +612,7 @@ impl Default for SettingsThemeConfig {
     fn default() -> Self {
         Self {
             theme: "forest".into(),
-            accent_color: "#236749".into(),
+            accent_color: "#5553d9".into(),
             custom_themes: Vec::new(),
         }
     }
@@ -815,7 +817,7 @@ pub struct ConfigState {
     path: RwLock<PathBuf>,
     default_path: PathBuf,
     location_path: PathBuf,
-    config: RwLock<AppConfig>,
+    config: RwLock<Arc<AppConfig>>,
     load_warning: RwLock<Option<String>>,
     needs_legacy_preferences_migration: RwLock<bool>,
     save_lock: Mutex<()>,
@@ -833,7 +835,7 @@ impl Default for AppConfig {
                 start_at_login: false,
                 close_on_blur: true,
                 keep_last_input: false,
-                compact_when_empty: false,
+                compact_when_empty: true,
                 show_dock_icon: default_show_dock_icon(),
                 empty_query_debounce_ms: default_empty_query_debounce_ms(),
                 non_empty_query_debounce_ms: default_non_empty_query_debounce_ms(),
@@ -930,7 +932,7 @@ impl ConfigState {
             path: RwLock::new(path),
             default_path,
             location_path,
-            config: RwLock::new(config),
+            config: RwLock::new(Arc::new(config)),
             load_warning: RwLock::new(load_warning),
             needs_legacy_preferences_migration: RwLock::new(needs_legacy_preferences_migration),
             save_lock: Mutex::new(()),
@@ -938,7 +940,9 @@ impl ConfigState {
         }
     }
 
-    pub fn snapshot(&self) -> AppConfig {
+    // Search and geometry only need a consistent read. Avoid copying
+    // every skin wallpaper and command icon on each keystroke.
+    pub fn snapshot(&self) -> Arc<AppConfig> {
         self.config
             .read()
             .map(|value| value.clone())
@@ -946,7 +950,7 @@ impl ConfigState {
     }
 
     #[cfg(test)]
-    fn replace(&self, config: AppConfig) -> Result<(AppConfig, AppConfig), String> {
+    fn replace(&self, config: AppConfig) -> Result<(Arc<AppConfig>, Arc<AppConfig>), String> {
         self.replace_with_side_effects(config, |_, _| Ok::<_, String>(|| Ok::<(), String>(())))
     }
 
@@ -954,7 +958,7 @@ impl ConfigState {
         &self,
         config: AppConfig,
         apply: Apply,
-    ) -> Result<(AppConfig, AppConfig), String>
+    ) -> Result<(Arc<AppConfig>, Arc<AppConfig>), String>
     where
         Apply: FnOnce(&AppConfig, &AppConfig) -> Result<Rollback, String>,
         Rollback: FnOnce() -> Result<(), String>,
@@ -972,7 +976,7 @@ impl ConfigState {
                 "配置来自更新版本 v{version}，当前版本禁止覆盖，请升级 Suo"
             ));
         }
-        let config = normalize_and_validate(config)?;
+        let config = Arc::new(normalize_and_validate(config)?);
         let previous = self
             .config
             .read()
@@ -1114,7 +1118,7 @@ impl ConfigState {
         let config_directory = config_path.parent().unwrap_or(Path::new("."));
         let default_config_directory = self.default_path.parent().unwrap_or(Path::new("."));
         AppConfigView {
-            config: self.snapshot(),
+            config: (*self.snapshot()).clone(),
             config_file_path: config_path.to_string_lossy().into_owned(),
             config_directory: config_directory.to_string_lossy().into_owned(),
             default_config_file_path: self.default_path.to_string_lossy().into_owned(),
@@ -1431,7 +1435,15 @@ fn migrate_config(mut config: AppConfig) -> Result<AppConfig, String> {
     }
     if config.version <= 16
         && config.script_commands.len() < MAX_COMMANDS
-        && !config_uses_keyword_or_id(&config, "qr", "qr-example")
+        && !config_uses_keyword(&config, "qr")
+        && !config
+            .script_commands
+            .iter()
+            .any(|c| c.id.trim().eq_ignore_ascii_case("qr-example"))
+        && !config
+            .web_searches
+            .iter()
+            .any(|c| c.id.trim().eq_ignore_ascii_case("qr-example"))
     {
         config.script_commands.push(default_qr_script_command());
     }
@@ -1443,70 +1455,26 @@ fn migrate_config(mut config: AppConfig) -> Result<AppConfig, String> {
         config.launcher.terminal.enabled = false;
     }
 
-    match config.version {
-        // v2 adds optional descriptions, v3 adds the empty-query compact mode,
-        // v4 adds per-script debounce, v5 adds custom themes, v6 splits the
-        // legacy appearance payload into launcherTheme/settingsTheme, v7 adds
-        // the configurable manual/instant settings save mode, and v8 adds
-        // independent empty/non-empty query debounce settings, v9 adds the
-        // launcher's cross-platform initial size and position fine tuning, and
-        // v10 adds the macOS Dock visibility preference, v11 makes the global
-        // launcher shortcut configurable, v12 adds optional per-command icons
-        // and empty-argument hints, v13 lets the shared fy command select
-        // Microsoft, Google, or Youdao as its translation provider, and v14
-        // lets each script result either copy stdout or explicitly execute it
-        // through the platform shell after a second user activation, v15 adds
-        // cross-platform login startup, disabled by default for old files, and
-        // v16 moves the bundled timestamp example to a user-owned script copy,
-        // v17 adds typed script results plus the dependency-free QR example,
-        // v18 adds the opt-out built-in terminal command and its terminal
-        // target preferences; v19 adds window UI branding preference and
-        // v20 stores adjustable search spacing in launcher skins.
-        // Older versions preserve their former behavior through serde defaults.
-        0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 => {
-            config.version = CONFIG_VERSION
-        }
-        19 => config.version = CONFIG_VERSION,
-        20 => {}
-        version => return Err(format!("不支持的配置版本 v{version}")),
-    }
+    // All other migrations use versioned deserialization defaults.
+    config.version = CONFIG_VERSION;
     Ok(config)
 }
 
-fn config_uses_keyword_or_id(config: &AppConfig, keyword: &str, script_id: &str) -> bool {
-    let keyword_matches = |value: &str| value.trim().eq_ignore_ascii_case(keyword);
-    config.script_commands.iter().any(|command| {
-        command.id.trim().eq_ignore_ascii_case(script_id)
-            || keyword_matches(&command.keyword)
-            || command.aliases.iter().any(|alias| keyword_matches(alias))
-    }) || keyword_matches(&config.translation.keyword)
-        || config
-            .translation
-            .aliases
-            .iter()
-            .any(|alias| keyword_matches(alias))
-        || config.web_searches.iter().any(|search| {
-            keyword_matches(&search.keyword)
-                || search.aliases.iter().any(|alias| keyword_matches(alias))
-        })
-}
-
 fn config_uses_keyword(config: &AppConfig, keyword: &str) -> bool {
-    let keyword_matches = |value: &str| value.trim().eq_ignore_ascii_case(keyword);
-    keyword_matches(&config.translation.keyword)
+    let matches = |primary: &str, aliases: &[String]| {
+        std::iter::once(primary)
+            .chain(aliases.iter().map(String::as_str))
+            .any(|value| value.trim().eq_ignore_ascii_case(keyword))
+    };
+    matches(&config.translation.keyword, &config.translation.aliases)
         || config
-            .translation
-            .aliases
+            .script_commands
             .iter()
-            .any(|alias| keyword_matches(alias))
-        || config.script_commands.iter().any(|command| {
-            keyword_matches(&command.keyword)
-                || command.aliases.iter().any(|alias| keyword_matches(alias))
-        })
-        || config.web_searches.iter().any(|search| {
-            keyword_matches(&search.keyword)
-                || search.aliases.iter().any(|alias| keyword_matches(alias))
-        })
+            .any(|c| matches(&c.keyword, &c.aliases))
+        || config
+            .web_searches
+            .iter()
+            .any(|c| matches(&c.keyword, &c.aliases))
 }
 
 fn validate_launcher(config: &LauncherConfig) -> Result<(), String> {
@@ -1593,7 +1561,16 @@ fn normalize_script(command: &mut ScriptCommandConfig) -> Result<(), String> {
     validate_command_icon_data_url(&command.icon_data_url, &format!("脚本 {}", command.name))?;
     command.aliases = normalize_aliases(&command.aliases, "脚本命令")?;
     command.script_path = required_trimmed(&command.script_path, "脚本路径", 1_024)?;
-    if command.script_path.starts_with("http://") || command.script_path.starts_with("https://") {
+    if command
+        .script_path
+        .split_once("://")
+        .is_some_and(|(scheme, _)| {
+            scheme.len() > 1
+                && scheme
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'.' | b'-'))
+        })
+    {
         return Err(format!("脚本 {} 不允许使用远程 URL", command.keyword));
     }
     if !(MIN_SCRIPT_DEBOUNCE_MS..=MAX_SCRIPT_DEBOUNCE_MS).contains(&command.debounce_ms) {
@@ -1632,39 +1609,21 @@ fn normalize_web_search(search: &mut WebSearchConfig) -> Result<(), String> {
 }
 
 trait ThemeEntry {
-    fn id(&self) -> &str;
-    fn set_id(&mut self, id: String);
-    fn name(&self) -> &str;
-    fn set_name(&mut self, name: String);
+    const PRESETS: &'static [&'static str];
+    fn identity(&mut self) -> (&mut String, &mut String);
 }
 
 impl ThemeEntry for LauncherCustomThemeConfig {
-    fn id(&self) -> &str {
-        &self.id
-    }
-    fn set_id(&mut self, id: String) {
-        self.id = id;
-    }
-    fn name(&self) -> &str {
-        &self.name
-    }
-    fn set_name(&mut self, name: String) {
-        self.name = name;
+    const PRESETS: &'static [&'static str] = &["simple", "midnight", "paper", "forest", "black"];
+    fn identity(&mut self) -> (&mut String, &mut String) {
+        (&mut self.id, &mut self.name)
     }
 }
 
 impl ThemeEntry for SettingsCustomThemeConfig {
-    fn id(&self) -> &str {
-        &self.id
-    }
-    fn set_id(&mut self, id: String) {
-        self.id = id;
-    }
-    fn name(&self) -> &str {
-        &self.name
-    }
-    fn set_name(&mut self, name: String) {
-        self.name = name;
+    const PRESETS: &'static [&'static str] = &["midnight", "paper", "forest", "black"];
+    fn identity(&mut self) -> (&mut String, &mut String) {
+        (&mut self.id, &mut self.name)
     }
 }
 
@@ -1687,40 +1646,32 @@ where
         ));
     }
 
-    let mut ids = HashMap::<String, String>::new();
-    for custom_theme in custom_themes.iter_mut() {
-        let id = required_trimmed(custom_theme.id(), "皮肤 ID", 64)?;
+    let mut ids = HashMap::new();
+    for custom_theme in custom_themes {
+        let (id, name) = custom_theme.identity();
+        *id = required_trimmed(id, "皮肤 ID", 64)?;
         if !id
             .bytes()
-            .all(|value| value.is_ascii_alphanumeric() || matches!(value, b'-' | b'_'))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
         {
             return Err(format!("皮肤 {id} 的 ID 只能包含字母、数字、- 和 _"));
         }
-        custom_theme.set_id(id);
-        let name = required_trimmed(custom_theme.name(), "皮肤名称", 40)?;
-        custom_theme.set_name(name);
-        if let Some(existing) = ids.insert(
-            custom_theme.id().to_ascii_lowercase(),
-            custom_theme.name().to_string(),
-        ) {
+        *name = required_trimmed(name, "皮肤名称", 40)?;
+        if let Some((_, existing)) = ids.insert(id.to_ascii_lowercase(), (id.clone(), name.clone()))
+        {
             return Err(format!(
-                "{scope_label}皮肤 ID {} 同时属于 {} 和 {}",
-                custom_theme.id(),
-                existing,
-                custom_theme.name()
+                "{scope_label}皮肤 ID {id} 同时属于 {existing} 和 {name}"
             ));
         }
         validate_theme(custom_theme)?;
     }
 
-    if !matches!(theme.as_str(), "midnight" | "paper" | "forest" | "black") {
+    if !T::PRESETS.contains(&theme.as_str()) {
         let selected = theme
             .strip_prefix("custom:")
             .ok_or_else(|| format!("{scope_label}主题必须是内置主题或 custom:<id>"))?;
-        let canonical_id = custom_themes
-            .iter()
-            .find(|custom_theme| custom_theme.id().eq_ignore_ascii_case(selected))
-            .map(|custom_theme| custom_theme.id().to_string())
+        let (canonical_id, _) = ids
+            .get(&selected.to_ascii_lowercase())
             .ok_or_else(|| format!("{scope_label}当前自定义皮肤不存在：{selected}"))?;
         *theme = format!("custom:{canonical_id}");
     }
@@ -1748,6 +1699,7 @@ fn normalize_settings_theme(theme: &mut SettingsThemeConfig) -> Result<(), Strin
 }
 
 fn validate_launcher_custom_theme(theme: &LauncherCustomThemeConfig) -> Result<(), String> {
+    required_trimmed(&theme.name, "皮肤名称", 40)?;
     for (value, label) in [
         (&theme.accent_color, "强调色"),
         (&theme.window_background, "窗口背景"),
@@ -1764,26 +1716,49 @@ fn validate_launcher_custom_theme(theme: &LauncherCustomThemeConfig) -> Result<(
     ] {
         validate_hex_color(value, &format!("搜索皮肤 {} 的{label}", theme.name))?;
     }
-    validate_range(
-        theme.window_border_width_px,
-        0,
-        4,
-        &theme.name,
-        "窗口边框宽度",
-    )?;
-    if !(256..=2_560).contains(&theme.window_width_px) {
-        return Err(format!(
-            "搜索皮肤 {} 的窗口宽度必须在 256–2560 px 之间",
-            theme.name
-        ));
+    for (value, min, max, label) in [
+        (theme.window_border_width_px, 0, 4, "窗口边框宽度"),
+        (theme.search_border_width_px, 0, 32, "搜索框边框宽度"),
+        (theme.search_left_space_px, 0, 128, "搜索框左侧留白"),
+        (theme.search_vertical_space_px, 0, 64, "搜索框上下留白"),
+        (theme.search_font_size_px, 1, 255, "搜索文字大小"),
+        (theme.normal_primary_font_size_px, 1, 255, "普通主文字大小"),
+        (
+            theme.normal_secondary_font_size_px,
+            1,
+            255,
+            "普通次文字大小",
+        ),
+        (
+            theme.selected_primary_font_size_px,
+            1,
+            255,
+            "选中主文字大小",
+        ),
+        (
+            theme.selected_secondary_font_size_px,
+            1,
+            255,
+            "选中次文字大小",
+        ),
+        (theme.icon_size_px, 1, 255, "图标尺寸"),
+    ] {
+        validate_range(value, min, max, &theme.name, label)?;
     }
-    validate_range(theme.window_radius_px, 0, 255, &theme.name, "窗口圆角")?;
+    validate_range(theme.window_width_px, 256, 2560, &theme.name, "窗口宽度")?;
     validate_range(
-        theme.search_border_width_px,
-        0,
-        32,
+        theme.search_width_px,
+        128,
+        theme.window_width_px,
         &theme.name,
-        "搜索框边框宽度",
+        "搜索框宽度",
+    )?;
+    validate_range(
+        theme.normal_row_height_px,
+        1,
+        1024,
+        &theme.name,
+        "普通结果行高",
     )?;
     if !matches!(
         theme.search_border_style.as_str(),
@@ -1791,71 +1766,6 @@ fn validate_launcher_custom_theme(theme: &LauncherCustomThemeConfig) -> Result<(
     ) {
         return Err(format!("搜索皮肤 {} 的搜索框边框样式无效", theme.name));
     }
-    validate_range(
-        theme.search_left_space_px,
-        0,
-        128,
-        &theme.name,
-        "搜索框左侧留白",
-    )?;
-    validate_range(
-        theme.search_vertical_space_px,
-        0,
-        64,
-        &theme.name,
-        "搜索框上下留白",
-    )?;
-    if !(128..=2_560).contains(&theme.search_width_px)
-        || theme.search_width_px > theme.window_width_px
-    {
-        return Err(format!(
-            "搜索皮肤 {} 的搜索框宽度必须在 128–窗口宽度 px 之间",
-            theme.name
-        ));
-    }
-    validate_range(
-        theme.search_font_size_px,
-        1,
-        255,
-        &theme.name,
-        "搜索文字大小",
-    )?;
-    validate_range(
-        theme.normal_primary_font_size_px,
-        1,
-        255,
-        &theme.name,
-        "普通主文字大小",
-    )?;
-    validate_range(
-        theme.normal_secondary_font_size_px,
-        1,
-        255,
-        &theme.name,
-        "普通次文字大小",
-    )?;
-    validate_range(
-        theme.normal_row_height_px,
-        1,
-        1_024,
-        &theme.name,
-        "普通结果行高",
-    )?;
-    validate_range(
-        theme.selected_primary_font_size_px,
-        1,
-        255,
-        &theme.name,
-        "选中主文字大小",
-    )?;
-    validate_range(
-        theme.selected_secondary_font_size_px,
-        1,
-        255,
-        &theme.name,
-        "选中次文字大小",
-    )?;
-    validate_range(theme.icon_size_px, 1, 255, &theme.name, "图标尺寸")?;
     if !matches!(theme.max_results, 6 | 8 | 10 | 12) {
         return Err(format!(
             "搜索皮肤 {} 最多只能显示 6、8、10 或 12 项结果",
@@ -1866,6 +1776,7 @@ fn validate_launcher_custom_theme(theme: &LauncherCustomThemeConfig) -> Result<(
 }
 
 fn validate_settings_custom_theme(theme: &SettingsCustomThemeConfig) -> Result<(), String> {
+    required_trimmed(&theme.name, "皮肤名称", 40)?;
     for (value, label) in [
         (&theme.accent_color, "强调色"),
         (&theme.window_background, "窗口背景"),
@@ -1895,149 +1806,73 @@ const LAUNCHER_THEME_BUNDLE_SCHEMA_V3: &str = "suo-launcher-theme-v3";
 #[allow(dead_code)]
 const SETTINGS_THEME_BUNDLE_SCHEMA: &str = "suo-settings-theme-v1";
 
-#[allow(dead_code)]
-const LAUNCHER_THEME_BUNDLE_FIELDS_V1: &[&str] = &[
-    "name",
-    "accentColor",
-    "windowBackground",
-    "windowBorder",
-    "windowBorderWidthPx",
-    "windowWidthPx",
-    "windowRadiusPx",
-    "searchBackground",
-    "searchBorder",
-    "searchBorderWidthPx",
-    "searchBorderStyle",
-    "searchWidthPx",
-    "searchTextColor",
-    "searchFontSizePx",
-    "normalRowBackground",
-    "normalPrimaryColor",
-    "normalSecondaryColor",
-    "normalPrimaryFontSizePx",
-    "normalSecondaryFontSizePx",
-    "normalRowHeightPx",
-    "selectedRowBackground",
-    "selectedPrimaryColor",
-    "selectedSecondaryColor",
-    "selectedPrimaryFontSizePx",
-    "selectedSecondaryFontSizePx",
-    "iconSizePx",
-    "showSearchIcon",
-    "showLogo",
-    "showSourceBadge",
-    "maxResults",
-    "windowOpacity",
-    "blurPx",
-    "shadowPercent",
-    "wallpaperDataUrl",
-    "wallpaperOpacity",
-    "platformOverrides",
-];
+// The serialized model is the field contract, including nested overrides.
+// Reject unknown or defaulted fields by comparing the full JSON round trip
+// after adding only the fields missing from that exact legacy version.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ThemeBundle {
+    schema: String,
+    version: u8,
+    theme: serde_json::Map<String, serde_json::Value>,
+}
 
-#[allow(dead_code)]
-const SETTINGS_THEME_BUNDLE_FIELDS: &[&str] = &[
-    "name",
-    "accentColor",
-    "windowBackground",
-    "titlebarBackground",
-    "sidebarBackground",
-    "contentBackground",
-    "cardBackground",
-    "borderColor",
-    "primaryTextColor",
-    "secondaryTextColor",
-    "navTextColor",
-    "selectedNavBackground",
-    "baseFontSizePx",
-    "radiusPx",
-    "windowOpacity",
-    "blurPx",
-    "shadowPercent",
-    "wallpaperDataUrl",
-    "wallpaperOpacity",
-    "platformOverrides",
-];
+impl ThemeBundle {
+    fn parse(value: &str) -> Result<Self, String> {
+        serde_json::from_str(value).map_err(|error| format!("皮肤导入 JSON 无效：{error}"))
+    }
 
-#[allow(dead_code)]
-const PLATFORM_OVERRIDE_FIELDS: &[&str] = &[
-    "enabled",
-    "windowsBlurPx",
-    "windowsOpacity",
-    "macosBlurPx",
-    "macosOpacity",
-];
+    fn add_missing(
+        &mut self,
+        key: &str,
+        value: impl Into<serde_json::Value>,
+    ) -> Result<(), String> {
+        if self.theme.insert(key.into(), value.into()).is_some() {
+            return Err(format!("当前皮肤版本不支持字段 {key}"));
+        }
+        Ok(())
+    }
 
-/// Parses one strict launcher-scope bundle. This deliberately does not accept
-/// the retired `suo-theme-v1` schema or a settings bundle.
+    fn decode<T: serde::de::DeserializeOwned + Serialize>(mut self, id: &str) -> Result<T, String> {
+        self.add_missing("id", id)?;
+        let payload = serde_json::Value::Object(self.theme);
+        let theme = T::deserialize(&payload).map_err(|error| format!("皮肤字段无效：{error}"))?;
+        if serde_json::to_value(&theme).map_err(|error| error.to_string())? != payload {
+            return Err("皮肤字段必须完整且不能包含未知字段".into());
+        }
+        Ok(theme)
+    }
+}
+
 #[allow(dead_code)]
 pub fn parse_launcher_theme_bundle(value: &str) -> Result<LauncherCustomThemeConfig, String> {
-    let root = serde_json::from_str::<serde_json::Value>(value)
-        .map_err(|error| format!("搜索皮肤 JSON 无效：{error}"))?;
-    let legacy_v1 = root.get("schema").and_then(serde_json::Value::as_str)
-        == Some(LAUNCHER_THEME_BUNDLE_SCHEMA_V1)
-        && root.get("version").and_then(serde_json::Value::as_u64) == Some(1);
-    let legacy_v2 = root.get("schema").and_then(serde_json::Value::as_str)
-        == Some(LAUNCHER_THEME_BUNDLE_SCHEMA_V2)
-        && root.get("version").and_then(serde_json::Value::as_u64) == Some(2);
-    let mut v2_fields = LAUNCHER_THEME_BUNDLE_FIELDS_V1.to_vec();
-    v2_fields.extend(["showProviderStatus", "showFooterHints"]);
-    let mut v3_fields = v2_fields.clone();
-    v3_fields.extend(["searchLeftSpacePx", "searchVerticalSpacePx"]);
-    let mut payload = if legacy_v1 {
-        parse_theme_bundle_payload(
-            value,
-            LAUNCHER_THEME_BUNDLE_SCHEMA_V1,
-            1,
-            LAUNCHER_THEME_BUNDLE_FIELDS_V1,
-        )?
-    } else if legacy_v2 {
-        parse_theme_bundle_payload(value, LAUNCHER_THEME_BUNDLE_SCHEMA_V2, 2, &v2_fields)?
-    } else {
-        parse_theme_bundle_payload(value, LAUNCHER_THEME_BUNDLE_SCHEMA_V3, 3, &v3_fields)?
-    };
-    if legacy_v1 {
-        payload.insert("showProviderStatus".into(), serde_json::Value::Bool(true));
-        payload.insert("showFooterHints".into(), serde_json::Value::Bool(true));
+    let mut bundle = ThemeBundle::parse(value)?;
+    match (bundle.schema.as_str(), bundle.version) {
+        (LAUNCHER_THEME_BUNDLE_SCHEMA_V1, 1)
+        | (LAUNCHER_THEME_BUNDLE_SCHEMA_V2, 2)
+        | (LAUNCHER_THEME_BUNDLE_SCHEMA_V3, 3) => {}
+        _ => return Err("搜索皮肤格式或版本不匹配".into()),
     }
-    if legacy_v1 || legacy_v2 {
-        payload.insert(
-            "searchLeftSpacePx".into(),
-            serde_json::json!(default_search_left_space_px()),
-        );
-        payload.insert(
-            "searchVerticalSpacePx".into(),
-            serde_json::json!(default_search_vertical_space_px()),
-        );
+    if bundle.version < 2 {
+        bundle.add_missing("showProviderStatus", true)?;
+        bundle.add_missing("showFooterHints", true)?;
     }
-    payload.insert(
-        "id".into(),
-        serde_json::Value::String("imported-launcher-theme".into()),
-    );
-    let theme =
-        serde_json::from_value::<LauncherCustomThemeConfig>(serde_json::Value::Object(payload))
-            .map_err(|error| format!("搜索皮肤导入字段无效：{error}"))?;
+    if bundle.version < 3 {
+        bundle.add_missing("searchLeftSpacePx", default_search_left_space_px())?;
+        bundle.add_missing("searchVerticalSpacePx", default_search_vertical_space_px())?;
+    }
+    let theme = bundle.decode("imported-launcher-theme")?;
     validate_launcher_custom_theme(&theme)?;
     Ok(theme)
 }
 
-/// Parses one strict settings-scope bundle. A launcher bundle is not a valid
-/// settings import even when every overlapping token happens to be valid.
 #[allow(dead_code)]
 pub fn parse_settings_theme_bundle(value: &str) -> Result<SettingsCustomThemeConfig, String> {
-    let mut payload = parse_theme_bundle_payload(
-        value,
-        SETTINGS_THEME_BUNDLE_SCHEMA,
-        1,
-        SETTINGS_THEME_BUNDLE_FIELDS,
-    )?;
-    payload.insert(
-        "id".into(),
-        serde_json::Value::String("imported-settings-theme".into()),
-    );
-    let theme =
-        serde_json::from_value::<SettingsCustomThemeConfig>(serde_json::Value::Object(payload))
-            .map_err(|error| format!("设置皮肤导入字段无效：{error}"))?;
+    let bundle = ThemeBundle::parse(value)?;
+    if bundle.schema != SETTINGS_THEME_BUNDLE_SCHEMA || bundle.version != 1 {
+        return Err("设置皮肤格式或版本不匹配".into());
+    }
+    let theme = bundle.decode("imported-settings-theme")?;
     validate_settings_custom_theme(&theme)?;
     Ok(theme)
 }
@@ -2056,59 +1891,6 @@ pub fn build_settings_theme_bundle(
 ) -> Result<serde_json::Value, String> {
     validate_settings_custom_theme(theme)?;
     build_theme_bundle(SETTINGS_THEME_BUNDLE_SCHEMA, 1, theme)
-}
-
-#[allow(dead_code)]
-fn parse_theme_bundle_payload(
-    value: &str,
-    expected_schema: &str,
-    expected_version: u64,
-    expected_theme_fields: &[&str],
-) -> Result<serde_json::Map<String, serde_json::Value>, String> {
-    let value = serde_json::from_str::<serde_json::Value>(value)
-        .map_err(|error| format!("皮肤导入 JSON 无效：{error}"))?;
-    let root = value
-        .as_object()
-        .ok_or_else(|| "皮肤导入必须是 JSON 对象".to_string())?;
-    validate_exact_object_fields(root, &["schema", "version", "theme"], "皮肤导入")?;
-    if root.get("schema").and_then(serde_json::Value::as_str) != Some(expected_schema) {
-        return Err(format!("皮肤导入 scope 不匹配；只接受 {expected_schema}"));
-    }
-    if root.get("version").and_then(serde_json::Value::as_u64) != Some(expected_version) {
-        return Err(format!("皮肤导入版本必须是 v{expected_version}"));
-    }
-    let theme = root
-        .get("theme")
-        .and_then(serde_json::Value::as_object)
-        .ok_or_else(|| "皮肤导入 theme 必须是对象".to_string())?;
-    validate_exact_object_fields(theme, expected_theme_fields, "皮肤导入 theme")?;
-    let overrides = theme
-        .get("platformOverrides")
-        .and_then(serde_json::Value::as_object)
-        .ok_or_else(|| "皮肤导入 platformOverrides 必须是对象".to_string())?;
-    validate_exact_object_fields(
-        overrides,
-        PLATFORM_OVERRIDE_FIELDS,
-        "皮肤导入 platformOverrides",
-    )?;
-    Ok(theme.clone())
-}
-
-#[allow(dead_code)]
-fn validate_exact_object_fields(
-    value: &serde_json::Map<String, serde_json::Value>,
-    expected: &[&str],
-    label: &str,
-) -> Result<(), String> {
-    if value.len() != expected.len()
-        || expected.iter().any(|field| !value.contains_key(*field))
-        || value
-            .keys()
-            .any(|field| !expected.contains(&field.as_str()))
-    {
-        return Err(format!("{label} 字段必须完整且不能包含未知字段"));
-    }
-    Ok(())
 }
 
 #[allow(dead_code)]
@@ -2192,6 +1974,21 @@ where
     Ok(())
 }
 
+// Preflight the same bounded image decoder before a WebView tries to render
+// a selected file. Saving still validates independently of this command.
+#[tauri::command]
+pub async fn validate_settings_image(value: String, icon: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if icon {
+            validate_command_icon_data_url(&value, "命令")
+        } else {
+            validate_wallpaper_data_url(&value, "预览")
+        }
+    })
+    .await
+    .map_err(|_| "无法检查图片".to_string())?
+}
+
 fn validate_wallpaper_data_url(value: &str, name: &str) -> Result<(), String> {
     validate_image_data_url(
         value,
@@ -2255,43 +2052,18 @@ fn validate_image_data_url(
             .map(|payload| (*mime_type, payload))
     })
     .ok_or_else(|| format!("{label}只允许 PNG、JPEG 或 WebP"))?;
-    if payload.is_empty() || payload.len() % 4 != 0 {
-        return Err(format!("{label}数据无效"));
+    // STANDARD rejects missing padding, invalid alphabet and non-zero tail
+    // bits. Bound the allocation before decoding, then check the exact size.
+    let too_large = || format!("{label}不能超过 {max_size_label}");
+    if payload.len() > max_bytes.div_ceil(3) * 4 {
+        return Err(too_large());
     }
-    let padding = if payload.ends_with("==") {
-        2
-    } else if payload.ends_with('=') {
-        1
-    } else {
-        0
-    };
-    let content_len = payload.len() - padding;
-    if !payload[..content_len]
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
-        || !payload[content_len..].bytes().all(|byte| byte == b'=')
-    {
-        return Err(format!("{label}数据无效"));
+    let decoded = STANDARD
+        .decode(payload)
+        .map_err(|_| format!("{label}数据无效"))?;
+    if decoded.len() > max_bytes {
+        return Err(too_large());
     }
-    let last_sextet = payload[..content_len]
-        .bytes()
-        .next_back()
-        .and_then(base64_sextet)
-        .ok_or_else(|| format!("{label}数据无效"))?;
-    if (padding == 2 && last_sextet & 0x0f != 0) || (padding == 1 && last_sextet & 0x03 != 0) {
-        return Err(format!("{label}数据无效"));
-    }
-    let decoded_bytes = payload
-        .len()
-        .checked_div(4)
-        .and_then(|groups| groups.checked_mul(3))
-        .and_then(|bytes| bytes.checked_sub(padding))
-        .ok_or_else(|| format!("{label}数据无效"))?;
-    if decoded_bytes > max_bytes {
-        return Err(format!("{label}不能超过 {max_size_label}"));
-    }
-    let decoded =
-        decode_base64(payload, decoded_bytes).ok_or_else(|| format!("{label}数据无效"))?;
     let is_complete_image = match mime_type {
         "image/png" => validate_png(&decoded),
         "image/jpeg" => validate_jpeg(&decoded),
@@ -2312,43 +2084,6 @@ fn validate_image_data_url(
         ));
     }
     Ok(())
-}
-
-/// Decodes a payload which has already passed the strict alphabet, padding and
-/// canonical-tail checks above. Keeping this decoder local avoids accepting a
-/// browser/runtime-specific forgiving Base64 variant.
-fn decode_base64(payload: &str, expected_len: usize) -> Option<Vec<u8>> {
-    let mut result = Vec::with_capacity(expected_len);
-    for group in payload.as_bytes().chunks(4) {
-        if group.len() != 4 {
-            return None;
-        }
-        let first = base64_sextet(group[0])?;
-        let second = base64_sextet(group[1])?;
-        result.push((first << 2) | (second >> 4));
-        if group[2] == b'=' {
-            continue;
-        }
-        let third = base64_sextet(group[2])?;
-        result.push((second << 4) | (third >> 2));
-        if group[3] == b'=' {
-            continue;
-        }
-        let fourth = base64_sextet(group[3])?;
-        result.push((third << 6) | fourth);
-    }
-    (result.len() == expected_len).then_some(result)
-}
-
-fn base64_sextet(byte: u8) -> Option<u8> {
-    match byte {
-        b'A'..=b'Z' => Some(byte - b'A'),
-        b'a'..=b'z' => Some(byte - b'a' + 26),
-        b'0'..=b'9' => Some(byte - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
 }
 
 /// Container checks above reject malformed framing before the decoder runs.
@@ -2906,10 +2641,7 @@ pub fn save_app_config(
     let shortcut_changed = previous.launcher.global_hotkey != config.launcher.global_hotkey;
     let providers_changed = provider_settings_changed(&previous, &config);
     dock::preference_changed(&app, config.launcher.show_dock_icon)?;
-    launcher.update_preferences(
-        config.launcher.close_on_blur,
-        config.launcher.keep_last_input,
-    );
+    launcher.set_close_on_blur(config.launcher.close_on_blur);
     if shortcut_changed {
         let label = hotkey::shortcut_label(&config.launcher.global_hotkey)
             .unwrap_or_else(|_| config.launcher.global_hotkey.clone());
@@ -2918,7 +2650,7 @@ pub fn save_app_config(
     if providers_changed {
         launcher.invalidate_provider_results();
     }
-    app.emit("app-config-updated", &config)
+    app.emit("app-config-updated", config.as_ref())
         .map_err(|error| format!("配置已保存，但无法通知窗口：{error}"))?;
     if providers_changed {
         app.emit("provider-config-updated", ())
@@ -3060,7 +2792,7 @@ mod tests {
                 .parent()
                 .expect("temporary config parent")
                 .join(CONFIG_LOCATION_FILE_NAME),
-            config: RwLock::new(AppConfig::default()),
+            config: RwLock::new(Arc::new(AppConfig::default())),
             load_warning: RwLock::new(None),
             needs_legacy_preferences_migration: RwLock::new(false),
             save_lock: Mutex::new(()),
@@ -3213,6 +2945,23 @@ mod tests {
     }
 
     #[test]
+    fn v20_keeps_launcher_preferences_and_simple_is_launcher_only() {
+        let mut old = AppConfig::default();
+        old.version = 20;
+        old.launcher_theme.theme = "midnight".into();
+        old.launcher_theme.accent_color = "#8a78ff".into();
+        old.launcher.compact_when_empty = false;
+        old.launcher.window_width_px = Some(870);
+        let mut migrated = normalize_and_validate(old).unwrap();
+        assert_eq!(migrated.version, CONFIG_VERSION);
+        assert_eq!(migrated.launcher_width(), 870.0);
+        assert_eq!(migrated.launcher_theme.theme, "midnight");
+        assert!(!migrated.launcher.compact_when_empty);
+        migrated.settings_theme.theme = "simple".into();
+        assert!(normalize_and_validate(migrated).is_err());
+    }
+
+    #[test]
     fn minimal_black_builtin_round_trips_in_both_independent_scopes() {
         let mut config = AppConfig::default();
         config.launcher_theme.theme = "black".into();
@@ -3250,32 +2999,8 @@ mod tests {
         assert_eq!(config.launcher_width(), 680.0);
     }
 
-    fn base64_encode(bytes: &[u8]) -> String {
-        const TABLE: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut result = String::with_capacity(4 * ((bytes.len() + 2) / 3));
-        for chunk in bytes.chunks(3) {
-            let a = chunk[0];
-            let b = *chunk.get(1).unwrap_or(&0);
-            let c = *chunk.get(2).unwrap_or(&0);
-            result.push(TABLE[(a >> 2) as usize] as char);
-            result.push(TABLE[(((a & 0x03) << 4) | (b >> 4)) as usize] as char);
-            result.push(if chunk.len() > 1 {
-                TABLE[(((b & 0x0f) << 2) | (c >> 6)) as usize] as char
-            } else {
-                '='
-            });
-            result.push(if chunk.len() > 2 {
-                TABLE[(c & 0x3f) as usize] as char
-            } else {
-                '='
-            });
-        }
-        result
-    }
-
     fn wallpaper_data_url(mime_type: &str, bytes: &[u8]) -> String {
-        format!("data:{mime_type};base64,{}", base64_encode(bytes))
+        format!("data:{mime_type};base64,{}", STANDARD.encode(bytes))
     }
 
     fn append_png_chunk(bytes: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
@@ -3416,6 +3141,29 @@ mod tests {
     }
 
     #[test]
+    fn script_paths_reject_mixed_case_and_other_remote_schemes() {
+        for path in ["HTTPS://example.com/a.py", "ftp://example.com/tool"] {
+            let mut config = AppConfig::default();
+            config.script_commands[0].script_path = path.into();
+            assert!(normalize_and_validate(config).is_err());
+        }
+    }
+
+    #[test]
+    fn queries_share_a_snapshot_until_configuration_changes() {
+        let path = temporary_config_path("snapshots");
+        let state = config_state_at(&path);
+        let old = state.snapshot();
+        assert!(Arc::ptr_eq(&old, &state.snapshot()));
+        let mut changed = (*old).clone();
+        changed.launcher.compact_when_empty = false;
+        state.replace(changed).unwrap();
+        assert!(old.launcher.compact_when_empty);
+        assert!(!state.snapshot().launcher.compact_when_empty);
+        remove_temporary_config(&path);
+    }
+
+    #[test]
     fn defaults_are_valid() {
         let config =
             normalize_and_validate(AppConfig::default()).expect("default config should be valid");
@@ -3425,8 +3173,10 @@ mod tests {
             config.settings_icon_style,
             SettingsIconStyle::TransparentColor
         );
+        assert_eq!(config.launcher_theme.theme, "simple");
+        assert!(config.launcher.compact_when_empty);
         assert_eq!(config.settings_theme.theme, "forest");
-        assert_eq!(config.settings_theme.accent_color, "#236749");
+        assert_eq!(config.settings_theme.accent_color, "#5553d9");
         assert_eq!(
             config.launcher.global_hotkey,
             hotkey::normalize_shortcut(&hotkey::default_shortcut()).unwrap()

@@ -49,7 +49,7 @@ test("library has bounded scroll, search focus, filters, and preview-only select
   await appearance(page);
   const dialog = await library(page);
   await expect(dialog.getByRole("searchbox", { name: "搜索皮肤名称" })).toBeFocused();
-  await expect(dialog.locator(".appearance-library-results > button")).toHaveCount(16);
+  await expect(dialog.locator(".appearance-library-results > button")).toHaveCount(17);
   const sizes = await dialog.locator(".appearance-library-results").evaluate((element) => ({ client: element.clientHeight, scroll: element.scrollHeight }));
   expect(sizes.scroll).toBeGreaterThan(sizes.client);
   const bounds = await dialog.boundingBox();
@@ -285,7 +285,7 @@ test("minimal black is built in for both scopes with opaque neutral surfaces", a
   await appearance(page);
   const launcherLibrary = await library(page);
   await launcherLibrary.getByRole("button", { name: "内置", exact: true }).click();
-  await expect(launcherLibrary.locator(".appearance-library-results > button")).toHaveCount(4);
+  await expect(launcherLibrary.locator(".appearance-library-results > button")).toHaveCount(5);
   await launcherLibrary.getByRole("button", { name: /极简黑/ }).click();
   await expect(page.locator(".appearance-launcher-preview")).toHaveCSS("--preview-window", "#000000");
   await expect(page.locator(".appearance-launcher-preview")).toHaveCSS("--preview-accent", "#707070");
@@ -418,4 +418,160 @@ test("legacy launcher bundles upgrade chrome and spacing for v3 exports", async 
   expect(bundle.theme.showFooterHints).toBe(false);
   expect(bundle.theme.searchLeftSpacePx).toBe(30);
   expect(bundle.theme.searchVerticalSpacePx).toBe(9);
+});
+
+test("busy Alt+Space does not block another hotkey and late captures are ignored", async ({page}) => {
+  await boot(page);
+  await page.evaluate(() => { window.__suoMock.altSpaceAvailable = false; });
+  const button = page.getByRole("button", {name: "全局快捷键"});
+  await button.click();
+  await expect(page.getByText(/Alt .* Space 暂不可用/)).toBeVisible();
+  await page.keyboard.press("k");
+  await expect(page.getByRole("alert")).toContainText("快捷键必须包含");
+  await page.keyboard.press("Escape");
+  await expect(button).toHaveAttribute("aria-pressed", "false");
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await button.click();
+  await page.keyboard.press("Control+Shift+k");
+  await expect(button.locator("kbd")).toHaveText(["Shift", "Ctrl", "K"]);
+  await page.evaluate(() => window.__suoMock.emit("hotkey-recording-captured", "alt+KeyT"));
+  await page.getByRole("button", {name: "保存设置"}).click();
+  expect(await page.evaluate(() => window.__suoMock.config.launcher.globalHotkey)).toBe("shift+control+KeyK");
+  expect(await page.evaluate(() => window.__suoMock.calls.filter(c => c.command === "set_hotkey_recording")
+    .map(c => c.args.recording))).toEqual([true, false, true, false]);
+});
+
+test("native capture, focus loss and a second click finish recording safely", async ({page}) => {
+  await boot(page);
+  const button = page.locator(".hotkey-recorder");
+  await button.click();
+  await button.click();
+  await expect(button).toHaveAttribute("aria-pressed", "false");
+  await button.click();
+  await page.evaluate(() => window.__suoMock.emit("hotkey-recording-stopped"));
+  await expect(button).toHaveAttribute("aria-pressed", "false");
+  await button.click();
+  await page.evaluate(() => window.__suoMock.emit("hotkey-recording-captured", "control+KeyJ"));
+  await expect(button.locator("kbd")).toHaveText(["Ctrl", "J"]);
+  await page.evaluate(() => { window.__suoMock.failNextSave = true; });
+  await page.getByRole("button", {name: "保存设置"}).click();
+  await expect(page.getByRole("alert")).toBeVisible();
+  expect(await page.evaluate(() => window.__suoMock.config.launcher.globalHotkey)).toBe("alt+Space");
+});
+
+test("reverting during an in-flight autosave persists the most recent edit", async ({page}) => {
+  await boot(page, {config: {saveSettingsManually: false}});
+  await page.evaluate(() => {
+    window.__suoMock.pauseSave = new Promise(resolve => { window.finishSave = resolve; });
+  });
+  const option = page.getByRole("checkbox", {name:/失去焦点时关闭/});
+  await option.uncheck();
+  await expect.poll(() => page.evaluate(() => window.__suoMock.calls.some(c => c.command === "save_app_config"))).toBe(true);
+  await option.check();
+  await page.evaluate(() => window.finishSave());
+  await expect.poll(() => page.evaluate(() => window.__suoMock.saves.map(c => c.launcher.closeOnBlur))).toEqual([false, true]);
+  await expect(page.getByText("所有设置已保存")).toBeVisible();
+});
+
+test("restoring the skin width clears the explicit override", async ({page}) => {
+  const config = fixtureConfig();
+  config.launcher.windowWidthPx = 980;
+  await boot(page, {config});
+  await page.getByRole("button", {name:/恢复跟随/}).click();
+  await expect(page.getByRole("spinbutton", {name:"启动器宽度 (px)"})).toHaveValue("720");
+  await page.getByRole("button", {name:"保存设置"}).click();
+  expect(await page.evaluate(() => window.__suoMock.config.launcher.windowWidthPx)).toBeNull();
+});
+
+test("skin copies retain the preview accent and can be undone independently", async ({page}, info) => {
+  const config = fixtureConfig();
+  config.launcherTheme.accentColor = "#204872";
+  await boot(page, {config});
+  await appearance(page);
+  await page.getByRole("button", {name:"复制为自定义皮肤"}).click();
+  await expect(page.locator(".appearance-launcher-preview")).toHaveCSS("--preview-accent", "#204872");
+  const hex = page.locator(".appearance-color-control input:not([type=color])").first();
+  await hex.fill("#no");
+  await expect(hex).toHaveAttribute("aria-invalid", "true");
+  await expect(page.locator(".appearance-edit-footer .primary")).toBeDisabled();
+  await hex.fill("#123456");
+  await expect(page.locator(".appearance-launcher-preview")).toHaveCSS("--preview-accent", "#123456");
+  await page.screenshot({path:info.outputPath("edit-skin.png")});
+  await page.getByRole("button", {name:"撤销修改"}).click();
+  await expect(page.locator(".appearance-theme-copy strong")).toHaveText("午夜");
+  await expect(page.locator(".settings-save-state")).toHaveText("所有设置已保存");
+});
+
+test("deleting a saved skin requires confirmation and keeps the other scope", async ({page}) => {
+  await boot(page, {config: {saveSettingsManually:false}});
+  await appearance(page);
+  await openCustomSkin(page, "launcher", "Test Launcher");
+  const remove = page.getByRole("button", {name:"删除", exact:true});
+  await remove.click();
+  await page.keyboard.press("Escape");
+  await expect(remove).toBeVisible();
+  expect(await page.evaluate(() => window.__suoMock.saves.length)).toBe(0);
+  await remove.click();
+  await page.getByRole("dialog").getByRole("button", {name:/删除/}).click();
+  await expect.poll(() => page.evaluate(() => window.__suoMock.config.launcherTheme.customThemes.length)).toBe(0);
+  expect(await page.evaluate(() => window.__suoMock.config.settingsTheme.customThemes.length)).toBe(1);
+});
+
+test("command filtering includes aliases, ignores whitespace and keeps drafts", async ({page}) => {
+  const config = fixtureConfig();
+  config.scriptCommands[0].aliases = ["customAlias"];
+  await boot(page, {config});
+  await nav(page, "脚本命令");
+  await page.getByRole("searchbox").fill("  CUSTOMALIAS ");
+  await page.locator(".configuration-summary-main").click();
+  await expect(page.locator(".configuration-editor")).toBeVisible();
+});
+
+test("manual keyboard save includes the focused number field and index status refreshes", async ({page}) => {
+  await boot(page);
+  const width = page.getByRole("spinbutton", {name:"启动器宽度 (px)"});
+  await width.fill("860");
+  await width.press("Control+s");
+  await expect.poll(() => page.evaluate(() => window.__suoMock.config.launcher.windowWidthPx)).toBe(860);
+  await nav(page, "搜索与索引");
+  const rebuild = page.getByRole("button", {name:/重建限定目录索引/});
+  await expect(page.getByText("已索引 42 个文件")).toBeVisible();
+  await rebuild.click();
+  await expect.poll(() => page.evaluate(() => window.__suoMock.calls.some(c => c.command === "rebuild_file_index"))).toBe(true);
+  await expect(rebuild).toBeEnabled();
+});
+
+test("the previous default accent follows Graphite but custom colors stay independent", async ({page}) => {
+  const config = fixtureConfig();
+  config.settingsTheme.accentColor = "#236749";
+  await boot(page, {config});
+  await expect(page.locator(".settings-sidebar")).toHaveCSS("background-color", "rgb(32, 33, 42)");
+  await expect(page.locator(".settings-stage")).toHaveCSS("--settings-accent", "#5553d9");
+  await appearance(page);
+  await openCustomSkin(page, "settings", "Test Settings");
+  await expect(page.locator(".appearance-settings-preview")).toHaveCSS("--preview-settings-accent", "#236749");
+  expect(await page.evaluate(() => window.__suoMock.saves.length)).toBe(0);
+});
+
+test("simple black is selectable only in the launcher and does not change existing geometry", async ({page}) => {
+  const config = fixtureConfig();
+  config.launcher.windowWidthPx = 960;
+  await boot(page, {config});
+  await appearance(page);
+  const dialog = await library(page);
+  await dialog.getByRole("button", {name:/简约黑/}).click();
+  await page.getByRole("button", {name:"预览空输入"}).click();
+  await expect(page.locator(".appearance-live-results")).toHaveCount(0);
+  await expect(page.locator(".appearance-live-search")).toContainText("搜索应用、文件");
+  await page.getByRole("button", {name:"预览结果"}).click();
+  await expect(page.locator(".appearance-live-results")).toBeVisible();
+  await page.locator(".appearance-edit-footer .primary").click();
+  await page.getByRole("button", {name:"保存设置"}).click();
+  await expect.poll(() => page.evaluate(() => window.__suoMock.config.launcherTheme.theme)).toBe("simple");
+  const launcher = await page.evaluate(() => window.__suoMock.config.launcher);
+  expect(launcher.windowWidthPx).toBe(960);
+  expect(launcher.compactWhenEmpty).toBe(false);
+  await page.getByRole("tab",{name:/设置界面皮肤/}).click();
+  await library(page);
+  await expect(dialog.getByRole("button", {name:/简约黑/})).toHaveCount(0);
 });

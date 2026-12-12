@@ -41,7 +41,7 @@ export type TranslationConfig = {
 export type ScriptRuntime = "python" | "powerShell" | "bash" | "executable";
 export type ScriptResultAction = "copy" | "executeShell";
 
-export type ScriptCommandConfig = {
+type Command = {
   id: string;
   name: string;
   keyword: string;
@@ -50,6 +50,9 @@ export type ScriptCommandConfig = {
   inputHint: string;
   aliases: string[];
   enabled: boolean;
+};
+
+export type ScriptCommandConfig = Command & {
   runtime: ScriptRuntime;
   scriptPath: string;
   resultAction: ScriptResultAction;
@@ -58,20 +61,12 @@ export type ScriptCommandConfig = {
   timeoutMs: number;
 };
 
-export type WebSearchConfig = {
-  id: string;
-  name: string;
-  keyword: string;
-  description: string;
-  iconDataUrl: string;
-  inputHint: string;
-  aliases: string[];
-  enabled: boolean;
+export type WebSearchConfig = Command & {
   urlTemplate: string;
 };
 
 export type BuiltinThemeId = "midnight" | "paper" | "forest" | "black";
-export type ThemeSelection = BuiltinThemeId | `custom:${string}`;
+export type ThemeSelection = BuiltinThemeId | "simple" | `custom:${string}`;
 export type SearchBorderStyle = "solid" | "dashed" | "dotted" | "double" | "none";
 
 export type PlatformThemeOverrides = {
@@ -149,19 +144,20 @@ export type SettingsCustomThemeConfig = ThemeBackgroundConfig & {
   radiusPx: number;
 };
 
-export type LauncherThemeConfig = {
+export type ThemeLibrary<T> = {
   theme: ThemeSelection;
   accentColor: string;
-  customThemes: LauncherCustomThemeConfig[];
+  customThemes: T[];
 };
 
-export type SettingsThemeConfig = {
-  theme: ThemeSelection;
-  accentColor: string;
-  customThemes: SettingsCustomThemeConfig[];
-};
+export type LauncherThemeConfig = ThemeLibrary<LauncherCustomThemeConfig>;
+export type SettingsThemeConfig = ThemeLibrary<SettingsCustomThemeConfig>;
 
-export const builtinThemeIds: readonly BuiltinThemeId[] = ["midnight", "paper", "forest", "black"];
+const sharedPresets = ["midnight", "paper", "forest", "black"] as const;
+export const builtinThemeIds = {
+  launcher: ["simple", ...sharedPresets],
+  settings: sharedPresets,
+} as const;
 
 /** Persisted visual limits shared by the editor and strict theme imports. */
 export const visualBounds = {
@@ -243,7 +239,13 @@ const palettes: Record<BuiltinThemeId, ThemePalette> = {
   },
 };
 
-function builtinLauncherTheme(id: BuiltinThemeId): LauncherCustomThemeConfig {
+function builtinLauncherTheme(id: BuiltinThemeId | "simple"): LauncherCustomThemeConfig {
+  if (id === "simple") return {
+    ...builtinLauncherTheme("black"), id, name: "Simple Black",
+    windowBorderWidthPx: 0, windowWidthPx: 720, windowRadiusPx: 18,
+    searchWidthPx: 700, searchFontSizePx: 24, searchTextColor: "#ffffff",
+    searchBorder: "#0b0d0d", searchBorderStyle: "solid", searchBorderWidthPx: 3,
+  };
   const palette = palettes[id];
   return {
     id,
@@ -288,15 +290,14 @@ function builtinLauncherTheme(id: BuiltinThemeId): LauncherCustomThemeConfig {
 
 function builtinSettingsTheme(id: BuiltinThemeId): SettingsCustomThemeConfig {
   const palette = palettes[id];
-  // The Forest settings canvas follows the light-content/dark-sidebar layout.
-  // Launcher Forest keeps its independent dark palette.
+  // Graphite keeps the settings preset ID independent of launcher Forest.
   if (id === "forest") return {
-    id, name: palette.name, accentColor: "#236749",
-    windowBackground: "#fcfcfa", titlebarBackground: "#ffffff",
-    sidebarBackground: "#192b25", contentBackground: "#fcfcfa",
-    cardBackground: "#ffffff", borderColor: "#e3e8e2",
-    primaryTextColor: "#25342d", secondaryTextColor: "#737f76",
-    navTextColor: "#bcc9c1", selectedNavBackground: "#31483b",
+    id, name: "Graphite", accentColor: "#5553d9",
+    windowBackground: "#f6f7fa", titlebarBackground: "#ffffff",
+    sidebarBackground: "#20212a", contentBackground: "#f6f7fa",
+    cardBackground: "#ffffff", borderColor: "#e3e5ec",
+    primaryTextColor: "#20212c", secondaryTextColor: "#626779",
+    navTextColor: "#d5d7e3", selectedNavBackground: "#3c3b62",
     baseFontSizePx: 14, radiusPx: 10,
     ...defaultBackground(100, 0, 30),
   };
@@ -321,44 +322,28 @@ function builtinSettingsTheme(id: BuiltinThemeId): SettingsCustomThemeConfig {
   };
 }
 
-function cloneBackground(background: ThemeBackgroundConfig): ThemeBackgroundConfig {
-  return { ...background, platformOverrides: { ...background.platformOverrides } };
+export function colorLuminance(hex: string) {
+  const channels = [1, 3, 5].map((index) => Number.parseInt(hex.slice(index, index + 2), 16) / 255);
+  const linear = channels.map((channel) => channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4);
+  return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
 }
 
-function cloneLauncherTheme(theme: LauncherCustomThemeConfig): LauncherCustomThemeConfig {
-  return { ...theme, ...cloneBackground(theme) };
-}
-
-function cloneSettingsTheme(theme: SettingsCustomThemeConfig): SettingsCustomThemeConfig {
-  return { ...theme, ...cloneBackground(theme) };
-}
-
-function createThemeId(scope: "launcher" | "settings") {
+export function createThemeId(scope: "launcher" | "settings") {
   const uuid = globalThis.crypto?.randomUUID?.();
   return uuid ? `${scope}-theme-${uuid}` : `${scope}-theme-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
 function asBuiltinThemeId(value: string): BuiltinThemeId {
-  return builtinThemeIds.includes(value as BuiltinThemeId) ? value as BuiltinThemeId : "midnight";
-}
-
-export function createLauncherTheme(sourceId: string = "midnight"): LauncherCustomThemeConfig {
-  const theme = builtinLauncherTheme(asBuiltinThemeId(sourceId));
-  return { ...theme, id: createThemeId("launcher"), name: "Custom launcher theme" };
-}
-
-export function createSettingsTheme(sourceId: string = "forest"): SettingsCustomThemeConfig {
-  const theme = builtinSettingsTheme(asBuiltinThemeId(sourceId));
-  return { ...theme, id: createThemeId("settings"), name: "Custom settings theme" };
+  return sharedPresets.includes(value as BuiltinThemeId) ? value as BuiltinThemeId : "midnight";
 }
 
 export function resolveLauncherTheme(scope: LauncherThemeConfig): LauncherCustomThemeConfig {
   if (scope.theme.startsWith("custom:")) {
     const id = scope.theme.slice("custom:".length).toLowerCase();
     const custom = scope.customThemes.find((theme) => theme.id.toLowerCase() === id);
-    if (custom) return cloneLauncherTheme(custom);
+    if (custom) return structuredClone(custom);
   }
-  const builtin = builtinLauncherTheme(asBuiltinThemeId(scope.theme));
+  const builtin = builtinLauncherTheme(scope.theme === "simple" ? "simple" : asBuiltinThemeId(scope.theme));
   // The scope-level accent remains a compatibility override for migrated
   // built-ins. Custom themes carry their own accent and never inherit it.
   return { ...builtin, accentColor: scope.accentColor || builtin.accentColor };
@@ -368,10 +353,11 @@ export function resolveSettingsTheme(scope: SettingsThemeConfig): SettingsCustom
   if (scope.theme.startsWith("custom:")) {
     const id = scope.theme.slice("custom:".length).toLowerCase();
     const custom = scope.customThemes.find((theme) => theme.id.toLowerCase() === id);
-    if (custom) return cloneSettingsTheme(custom);
+    if (custom) return structuredClone(custom);
   }
   const builtin = builtinSettingsTheme(asBuiltinThemeId(scope.theme));
-  return { ...builtin, accentColor: scope.accentColor || builtin.accentColor };
+  const oldDefault = scope.theme === "forest" && scope.accentColor.toLowerCase() === "#236749";
+  return !scope.accentColor || oldDefault ? builtin : { ...builtin, accentColor: scope.accentColor };
 }
 
 export type AppConfig = {
@@ -426,7 +412,7 @@ export async function loadAppConfig() {
   }
 }
 
-function platformMaterial(theme: ThemeBackgroundConfig) {
+export function platformMaterial(theme: ThemeBackgroundConfig) {
   const isMac = /Mac/i.test(navigator.platform);
   const isWindows = /Win/i.test(navigator.platform);
   const overrides = theme.platformOverrides;
@@ -436,7 +422,16 @@ function platformMaterial(theme: ThemeBackgroundConfig) {
   };
 }
 
-function wallpaperImage(dataUrl: string) {
+export function readDataUrl(file: File) {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
+
+export function wallpaperImage(dataUrl: string) {
   return /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(dataUrl) ? `url("${dataUrl}")` : "none";
 }
 
@@ -452,7 +447,7 @@ export function applyLauncherAppearance(scope: LauncherThemeConfig, launcher?: L
   const windowWidthPx = launcher?.windowWidthPx ?? theme.windowWidthPx;
   const searchHorizontalMargin = Math.max(0, theme.windowWidthPx - theme.searchWidthPx);
   const searchWidthPx = Math.max(visualBounds.launcherTheme.searchWidthPx.min, Math.min(windowWidthPx, windowWidthPx - searchHorizontalMargin));
-  const searchSideGapPx = Math.min(12, theme.searchLeftSpacePx);
+  const searchSideGapPx = Math.min(12, theme.searchLeftSpacePx, searchHorizontalMargin / 2 || 12);
   const root = document.documentElement;
   root.dataset.launcherNeutralChrome = String([theme.accentColor, theme.windowBackground, theme.searchBackground].every(isNeutralColor));
   root.dataset.launcherShowSearchIcon = String(theme.showSearchIcon);
@@ -510,6 +505,7 @@ function isNeutralColor(hex: string) {
 export function applySettingsAppearance(scope: SettingsThemeConfig) {
   const theme = resolveSettingsTheme(scope);
   const material = platformMaterial(theme);
+  const light = colorLuminance(theme.cardBackground) > .18;
   const neutralChrome = [theme.accentColor, theme.windowBackground, theme.sidebarBackground, theme.cardBackground].every(isNeutralColor);
   setCssVariables({
     "--settings-window-bg": theme.windowBackground,
@@ -521,6 +517,8 @@ export function applySettingsAppearance(scope: SettingsThemeConfig) {
     "--settings-primary-text": theme.primaryTextColor,
     "--settings-secondary-text": theme.secondaryTextColor,
     "--settings-nav-text": theme.navTextColor,
+    "--nav-active": scope.theme === "forest" ? "#ffffff" : theme.navTextColor,
+    "--nav-icon": scope.theme === "forest" ? "#bbbaff" : theme.navTextColor,
     "--settings-nav-selected-bg": theme.selectedNavBackground,
     "--settings-font-size": `${theme.baseFontSizePx}px`,
     "--settings-radius": `${theme.radiusPx}px`,
@@ -534,8 +532,10 @@ export function applySettingsAppearance(scope: SettingsThemeConfig) {
     // Native app icons and semantic danger/warning colours remain independent.
     "--settings-scope-launcher": neutralChrome ? theme.primaryTextColor : "#8a78ff",
     "--settings-scope-settings": neutralChrome ? theme.primaryTextColor : "#48d5b0",
-    "--settings-success": neutralChrome ? "#a0a0a0" : "#65dca9",
-    "--settings-success-foreground": neutralChrome ? "#000000" : "#ffffff",
+    "--on-accent": colorLuminance(theme.accentColor) > .179 ? "#000000" : "#ffffff",
+    "--settings-success": neutralChrome ? theme.primaryTextColor : light ? "#4d50bb" : "#acaaff",
+    "--settings-danger": light ? "#ad2437" : "#ff9cac",
+    "--settings-warning": light ? "#8c5007" : "#f0ba65",
   });
   return theme;
 }
@@ -591,10 +591,8 @@ const colorPattern = /^#[0-9a-fA-F]{6}$/;
 const imagePattern = /^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/]+={0,2})$/;
 const maxWallpaperBytes = 1_572_864;
 const maxWallpaperDimension = 4_096;
-const maxWallpaperPixels = maxWallpaperDimension * maxWallpaperDimension;
 const maxCommandIconBytes = 256 * 1024;
 const maxCommandIconDimension = 512;
-const maxCommandIconPixels = maxCommandIconDimension * maxCommandIconDimension;
 const wallpaperDecodeTimeoutMs = 3_000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -627,68 +625,32 @@ function assertColor(value: unknown, label: string) {
   if (!colorPattern.test(value)) throw new Error(`${label} must use #RRGGBB`);
 }
 
-function assertWallpaper(value: unknown) {
+function assertWallpaper(value: unknown, limit = maxWallpaperBytes): asserts value is string {
   assertString(value, "wallpaperDataUrl");
   if (!value) return;
-  const match = value.match(imagePattern);
-  if (!match || match[2].length % 4 !== 0 || /=[^=]/.test(match[2])) {
-    throw new Error("wallpaperDataUrl must be a PNG, JPEG, or WebP data URL");
+  const payload = value.match(imagePattern)?.[2];
+  if (!payload || payload.length % 4 !== 0 || payload.length > Math.ceil(limit / 3) * 4) {
+    throw new Error("Invalid or oversized PNG, JPEG, or WebP data URL");
   }
-  const payload = match[2];
-  const padding = payload.endsWith("==") ? 2 : payload.endsWith("=") ? 1 : 0;
-  if ((payload.length / 4) * 3 - padding > maxWallpaperBytes) throw new Error("wallpaperDataUrl is too large");
-  const lastSextet = base64Sextet(payload[payload.length - padding - 1]);
-  if (lastSextet === null || (padding === 2 && (lastSextet & 0x0f) !== 0) || (padding === 1 && (lastSextet & 0x03) !== 0)) {
-    throw new Error("wallpaperDataUrl must use canonical Base64 padding");
-  }
-  try {
-    const bytes = decodeBase64(payload);
-    if (!bytes || bytes.length !== (payload.length / 4) * 3 - padding) throw new Error("invalid Base64 payload");
-    const valid = match[1] === "png" ? validatePng(bytes)
-      : match[1] === "jpeg" ? validateJpeg(bytes)
-        : validateWebp(bytes);
-    if (!valid) throw new Error("incomplete image payload");
-  } catch {
-    throw new Error("wallpaperDataUrl must contain a complete PNG, JPEG, or WebP payload");
+  const bytes = atob(payload);
+  if (bytes.length > limit || btoa(bytes) !== payload) throw new Error("Invalid Base64 image data");
+}
+
+async function validateImage(value: unknown, icon: boolean) {
+  assertWallpaper(value, icon ? maxCommandIconBytes : maxWallpaperBytes);
+  if (!value) return;
+  // Check container integrity and allocation limits in Rust before asking
+  // the WebView to decode. A saved config is checked again independently.
+  await invoke("validate_settings_image", { value, icon });
+  const { width, height } = await decodeLocalImageDataUrl(value, "Cannot decode image");
+  const max = icon ? maxCommandIconDimension : maxWallpaperDimension;
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1 || width > max || height > max) {
+    throw new Error("Invalid image dimensions");
   }
 }
 
-/**
- * Re-validates an already strict data URL through the browser decoder before
- * an import/selection UI accepts it. The Rust save path performs the matching
- * decode with allocation limits, so this is an early UI failure rather than a
- * security boundary.
- */
-export async function validateWallpaperImageDataUrl(value: unknown): Promise<void> {
-  assertWallpaper(value);
-  if (value === "") return;
-  const { width, height } = await decodeLocalImageDataUrl(
-    value as string,
-    "wallpaperDataUrl must decode to a complete PNG, JPEG, or WebP image",
-  );
-  if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1 || width > maxWallpaperDimension || height > maxWallpaperDimension || width * height > maxWallpaperPixels) {
-    throw new Error("wallpaper image dimensions exceed the allowed limit");
-  }
-}
-
-export async function validateCommandIconImageDataUrl(value: unknown): Promise<void> {
-  assertWallpaper(value);
-  if (value === "") return;
-  const match = (value as string).match(imagePattern);
-  if (!match) throw new Error("command icon must be a PNG, JPEG, or WebP data URL");
-  const payload = match[2];
-  const padding = payload.endsWith("==") ? 2 : payload.endsWith("=") ? 1 : 0;
-  if ((payload.length / 4) * 3 - padding > maxCommandIconBytes) {
-    throw new Error("command icon is too large");
-  }
-  const { width, height } = await decodeLocalImageDataUrl(
-    value as string,
-    "command icon must decode to a complete PNG, JPEG, or WebP image",
-  );
-  if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1 || width > maxCommandIconDimension || height > maxCommandIconDimension || width * height > maxCommandIconPixels) {
-    throw new Error("command icon dimensions exceed the allowed limit");
-  }
-}
+export const validateWallpaperImageDataUrl = (value: unknown) => validateImage(value, false);
+export const validateCommandIconImageDataUrl = (value: unknown) => validateImage(value, true);
 
 async function decodeLocalImageDataUrl(value: string, failure: string) {
   if (typeof Image === "undefined") throw new Error(failure);
@@ -715,225 +677,6 @@ async function decodeLocalImageDataUrl(value: string, failure: string) {
   }
 }
 
-function base64Sextet(value: string | undefined) {
-  if (!value) return null;
-  const code = value.charCodeAt(0);
-  if (code >= 65 && code <= 90) return code - 65;
-  if (code >= 97 && code <= 122) return code - 97 + 26;
-  if (code >= 48 && code <= 57) return code - 48 + 52;
-  return value === "+" ? 62 : value === "/" ? 63 : null;
-}
-
-function decodeBase64(payload: string) {
-  const decoded = globalThis.atob(payload);
-  const bytes = new Uint8Array(decoded.length);
-  for (let index = 0; index < decoded.length; index += 1) bytes[index] = decoded.charCodeAt(index);
-  return bytes;
-}
-
-function readU32BE(bytes: Uint8Array, offset: number) {
-  return bytes[offset] * 0x1_000000 + (bytes[offset + 1] << 16) + (bytes[offset + 2] << 8) + bytes[offset + 3];
-}
-
-function readU32LE(bytes: Uint8Array, offset: number) {
-  return bytes[offset] + (bytes[offset + 1] << 8) + (bytes[offset + 2] << 16) + bytes[offset + 3] * 0x1_000000;
-}
-
-function fourCc(bytes: Uint8Array, offset: number) {
-  return String.fromCharCode(bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]);
-}
-
-function pngCrc32(bytes: Uint8Array, start: number, end: number) {
-  let crc = 0xffff_ffff;
-  for (let index = start; index < end; index += 1) {
-    crc ^= bytes[index];
-    for (let bit = 0; bit < 8; bit += 1) crc = (crc & 1) === 0 ? crc >>> 1 : (crc >>> 1) ^ 0xedb8_8320;
-  }
-  return (crc ^ 0xffff_ffff) >>> 0;
-}
-
-function validatePngIhdr(data: Uint8Array) {
-  if (data.length !== 13 || readU32BE(data, 0) === 0 || readU32BE(data, 4) === 0 || data[10] !== 0 || data[11] !== 0 || (data[12] !== 0 && data[12] !== 1)) return false;
-  const bitDepth = data[8];
-  const colorType = data[9];
-  return (colorType === 0 && [1, 2, 4, 8, 16].includes(bitDepth))
-    || ((colorType === 2 || colorType === 4 || colorType === 6) && (bitDepth === 8 || bitDepth === 16))
-    || (colorType === 3 && [1, 2, 4, 8].includes(bitDepth));
-}
-
-function validatePng(bytes: Uint8Array) {
-  const signature = [137, 80, 78, 71, 13, 10, 26, 10];
-  if (bytes.length < signature.length || signature.some((value, index) => bytes[index] !== value)) return false;
-  let position = signature.length;
-  let sawIhdr = false;
-  let sawPlte = false;
-  let sawIdat = false;
-  let leftIdat = false;
-  let indexedColor = false;
-  while (position < bytes.length) {
-    if (position + 12 > bytes.length) return false;
-    const length = readU32BE(bytes, position);
-    const dataStart = position + 8;
-    const dataEnd = dataStart + length;
-    const chunkEnd = dataEnd + 4;
-    if (!Number.isSafeInteger(chunkEnd) || chunkEnd > bytes.length) return false;
-    const kind = fourCc(bytes, position + 4);
-    const data = bytes.subarray(dataStart, dataEnd);
-    if (pngCrc32(bytes, position + 4, dataEnd) !== readU32BE(bytes, dataEnd)) return false;
-    if (!sawIhdr) {
-      if (kind !== "IHDR" || !validatePngIhdr(data)) return false;
-      indexedColor = data[9] === 3;
-      sawIhdr = true;
-    } else if (kind === "IHDR") {
-      return false;
-    } else if (kind === "PLTE") {
-      if (sawIdat || data.length === 0 || data.length % 3 !== 0 || data.length > 768) return false;
-      sawPlte = true;
-    } else if (kind === "IDAT") {
-      if (leftIdat || data.length === 0) return false;
-      sawIdat = true;
-    } else if (kind === "IEND") {
-      return data.length === 0 && sawIdat && (!indexedColor || sawPlte) && chunkEnd === bytes.length;
-    } else if (sawIdat) {
-      leftIdat = true;
-    }
-    position = chunkEnd;
-  }
-  return false;
-}
-
-function jpegMarker(bytes: Uint8Array, position: number): [number, number] | null {
-  if (bytes[position] !== 0xff) return null;
-  let markerEnd = position + 1;
-  while (bytes[markerEnd] === 0xff) markerEnd += 1;
-  const marker = bytes[markerEnd];
-  return marker === undefined || marker === 0 ? null : [marker, markerEnd + 1];
-}
-
-function isJpegFrameMarker(marker: number) {
-  return (marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7) || (marker >= 0xc9 && marker <= 0xcb) || (marker >= 0xcd && marker <= 0xcf);
-}
-
-function validateJpegFrame(segment: Uint8Array) {
-  if (segment.length < 6) return false;
-  const components = segment[5];
-  const height = (segment[1] << 8) | segment[2];
-  const width = (segment[3] << 8) | segment[4];
-  return components > 0 && height > 0 && width > 0 && segment.length === 6 + components * 3;
-}
-
-function validateJpegScanHeader(segment: Uint8Array) {
-  const components = segment[0];
-  return components > 0 && segment.length === 4 + components * 2;
-}
-
-function jpegScanEnd(bytes: Uint8Array, position: number): number | -1 | null {
-  while (position < bytes.length) {
-    if (bytes[position] !== 0xff) {
-      position += 1;
-      continue;
-    }
-    const markerStart = position;
-    position += 1;
-    while (bytes[position] === 0xff) position += 1;
-    const marker = bytes[position];
-    if (marker === undefined) return null;
-    if (marker === 0) {
-      position += 1;
-      continue;
-    }
-    if (marker >= 0xd0 && marker <= 0xd7) {
-      position += 1;
-      continue;
-    }
-    if (marker === 0xd9) return position + 1 === bytes.length ? -1 : null;
-    return markerStart;
-  }
-  return null;
-}
-
-function validateJpeg(bytes: Uint8Array) {
-  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return false;
-  let position = 2;
-  let sawFrame = false;
-  let sawScan = false;
-  while (position < bytes.length) {
-    const markerData = jpegMarker(bytes, position);
-    if (!markerData) return false;
-    const [marker, markerEnd] = markerData;
-    position = markerEnd;
-    if (marker === 0xd9) return sawFrame && sawScan && position === bytes.length;
-    if (marker === 0xd8) return false;
-    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
-    if (position + 2 > bytes.length) return false;
-    const length = (bytes[position] << 8) | bytes[position + 1];
-    if (length < 2 || position + length > bytes.length) return false;
-    const segmentEnd = position + length;
-    const segment = bytes.subarray(position + 2, segmentEnd);
-    if (isJpegFrameMarker(marker)) {
-      if (!validateJpegFrame(segment)) return false;
-      sawFrame = true;
-    }
-    if (marker === 0xda) {
-      if (!sawFrame || !validateJpegScanHeader(segment)) return false;
-      sawScan = true;
-      const scanEnd = jpegScanEnd(bytes, segmentEnd);
-      if (scanEnd === -1) return true;
-      if (scanEnd === null) return false;
-      position = scanEnd;
-    } else {
-      position = segmentEnd;
-    }
-  }
-  return false;
-}
-
-function validateWebpVp8(data: Uint8Array) {
-  if (data.length < 10 || (data[0] & 1) !== 0 || data[3] !== 0x9d || data[4] !== 0x01 || data[5] !== 0x2a) return false;
-  const width = ((data[7] << 8) | data[6]) & 0x3fff;
-  const height = ((data[9] << 8) | data[8]) & 0x3fff;
-  return width > 0 && height > 0;
-}
-
-function validateWebpVp8l(data: Uint8Array) {
-  if (data.length < 5 || data[0] !== 0x2f) return false;
-  const dimensions = readU32LE(data, 1);
-  return (dimensions >>> 29) === 0;
-}
-
-function validateWebpVp8x(data: Uint8Array) {
-  return data.length === 10 && (data[0] & 0x01) === 0 && data[1] === 0 && data[2] === 0 && data[3] === 0;
-}
-
-function validateWebpChunks(bytes: Uint8Array) {
-  let position = 0;
-  let sawImage = false;
-  while (position < bytes.length) {
-    if (position + 8 > bytes.length) return false;
-    const length = readU32LE(bytes, position + 4);
-    const dataStart = position + 8;
-    const dataEnd = dataStart + length;
-    const next = dataEnd + length % 2;
-    if (!Number.isSafeInteger(next) || next > bytes.length) return false;
-    const kind = fourCc(bytes, position);
-    const data = bytes.subarray(dataStart, dataEnd);
-    const valid = kind === "VP8 " ? validateWebpVp8(data)
-      : kind === "VP8L" ? validateWebpVp8l(data)
-        : kind === "VP8X" ? validateWebpVp8x(data)
-          : kind === "ANMF" ? data.length >= 16 && validateWebpChunks(data.subarray(16))
-            : true;
-    if (!valid) return false;
-    if (kind === "VP8 " || kind === "VP8L" || kind === "ANMF") sawImage = true;
-    position = next;
-  }
-  return sawImage;
-}
-
-function validateWebp(bytes: Uint8Array) {
-  if (bytes.length < 20 || fourCc(bytes, 0) !== "RIFF" || fourCc(bytes, 8) !== "WEBP" || readU32LE(bytes, 4) + 8 !== bytes.length) return false;
-  return validateWebpChunks(bytes.subarray(12));
-}
-
 function assertBackground(theme: Record<string, unknown>) {
   assertIntegerInRange(theme.windowOpacity, 70, 100, "windowOpacity");
   assertIntegerInRange(theme.blurPx, 0, 40, "blurPx");
@@ -958,23 +701,12 @@ function assertLauncherTheme(theme: Record<string, unknown>, requireVisibility =
   assertName(theme.name);
   for (const field of ["accentColor", "windowBackground", "windowBorder", "searchBackground", "searchBorder", "searchTextColor", "normalRowBackground", "normalPrimaryColor", "normalSecondaryColor", "selectedRowBackground", "selectedPrimaryColor", "selectedSecondaryColor"]) assertColor(theme[field], field);
   assertIntegerInRange(theme.windowBorderWidthPx, 0, 4, "windowBorderWidthPx");
-  assertIntegerInRange(theme.windowWidthPx, visualBounds.launcherTheme.windowWidthPx.min, visualBounds.launcherTheme.windowWidthPx.max, "windowWidthPx");
-  assertIntegerInRange(theme.windowRadiusPx, visualBounds.launcherTheme.windowRadiusPx.min, visualBounds.launcherTheme.windowRadiusPx.max, "windowRadiusPx");
-  assertIntegerInRange(theme.searchBorderWidthPx, visualBounds.launcherTheme.searchBorderWidthPx.min, visualBounds.launcherTheme.searchBorderWidthPx.max, "searchBorderWidthPx");
-  if (theme.searchBorderStyle !== "solid" && theme.searchBorderStyle !== "dashed" && theme.searchBorderStyle !== "dotted" && theme.searchBorderStyle !== "double" && theme.searchBorderStyle !== "none") throw new Error("searchBorderStyle is invalid");
-  if (requireSpacing) {
-    assertIntegerInRange(theme.searchLeftSpacePx, visualBounds.launcherTheme.searchLeftSpacePx.min, visualBounds.launcherTheme.searchLeftSpacePx.max, "searchLeftSpacePx");
-    assertIntegerInRange(theme.searchVerticalSpacePx, visualBounds.launcherTheme.searchVerticalSpacePx.min, visualBounds.launcherTheme.searchVerticalSpacePx.max, "searchVerticalSpacePx");
+  for (const [field, bounds] of Object.entries(visualBounds.launcherTheme)) {
+    if (!requireSpacing && (field === "searchLeftSpacePx" || field === "searchVerticalSpacePx")) continue;
+    assertIntegerInRange(theme[field], bounds.min, bounds.max, field);
   }
-  assertIntegerInRange(theme.searchWidthPx, visualBounds.launcherTheme.searchWidthPx.min, visualBounds.launcherTheme.searchWidthPx.max, "searchWidthPx");
+  if (!["solid", "dashed", "dotted", "double", "none"].includes(theme.searchBorderStyle as string)) throw new Error("searchBorderStyle is invalid");
   if ((theme.searchWidthPx as number) > (theme.windowWidthPx as number)) throw new Error("searchWidthPx cannot exceed windowWidthPx");
-  assertIntegerInRange(theme.searchFontSizePx, visualBounds.launcherTheme.searchFontSizePx.min, visualBounds.launcherTheme.searchFontSizePx.max, "searchFontSizePx");
-  assertIntegerInRange(theme.normalPrimaryFontSizePx, visualBounds.launcherTheme.normalPrimaryFontSizePx.min, visualBounds.launcherTheme.normalPrimaryFontSizePx.max, "normalPrimaryFontSizePx");
-  assertIntegerInRange(theme.normalSecondaryFontSizePx, visualBounds.launcherTheme.normalSecondaryFontSizePx.min, visualBounds.launcherTheme.normalSecondaryFontSizePx.max, "normalSecondaryFontSizePx");
-  assertIntegerInRange(theme.normalRowHeightPx, visualBounds.launcherTheme.normalRowHeightPx.min, visualBounds.launcherTheme.normalRowHeightPx.max, "normalRowHeightPx");
-  assertIntegerInRange(theme.selectedPrimaryFontSizePx, visualBounds.launcherTheme.selectedPrimaryFontSizePx.min, visualBounds.launcherTheme.selectedPrimaryFontSizePx.max, "selectedPrimaryFontSizePx");
-  assertIntegerInRange(theme.selectedSecondaryFontSizePx, visualBounds.launcherTheme.selectedSecondaryFontSizePx.min, visualBounds.launcherTheme.selectedSecondaryFontSizePx.max, "selectedSecondaryFontSizePx");
-  assertIntegerInRange(theme.iconSizePx, visualBounds.launcherTheme.iconSizePx.min, visualBounds.launcherTheme.iconSizePx.max, "iconSizePx");
   if (theme.maxResults !== 6 && theme.maxResults !== 8 && theme.maxResults !== 10 && theme.maxResults !== 12) throw new Error("maxResults is invalid");
   assertBoolean(theme.showSearchIcon, "showSearchIcon");
   assertBoolean(theme.showLogo, "showLogo");

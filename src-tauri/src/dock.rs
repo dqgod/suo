@@ -33,7 +33,8 @@ pub fn apply_initial_visibility(app: &mut tauri::App) {
 #[cfg(not(target_os = "macos"))]
 pub fn apply_initial_visibility(_app: &mut tauri::App) {}
 
-pub fn visible_for_settings(preference_enabled: bool, settings_visible: bool) -> bool {
+#[cfg(any(target_os = "macos", test))]
+fn visible_for_settings(preference_enabled: bool, settings_visible: bool) -> bool {
     preference_enabled && settings_visible
 }
 

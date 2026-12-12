@@ -4,81 +4,6 @@
   background: transparent;
   font-synthesis: none;
   text-rendering: optimizeLegibility;
-  --accent: #8a78ff;
-  --page: #0b1222;
-  --surface: #0c1326;
-  --surface-strong: #101a30;
-  --field: #161f39;
-  --text: #f5f7ff;
-  --muted: #91a0c7;
-  --subtle: #687590;
-  --line: rgba(132, 145, 182, 0.14);
-  --selection: #302b63;
-  --window-opacity: 96%;
-  --window-blur: 18px;
-  --window-radius: 18px;
-  --window-shadow-opacity: 0.45;
-  --base-font-size: 14px;
-  --result-row-height: 58px;
-  --result-icon-size: 32px;
-  --launcher-width: 720px;
-  --wallpaper-image: none;
-  --wallpaper-opacity: 0;
-  --launcher-window-bg: #0b1222;
-  --launcher-window-border: #66728f;
-  --launcher-window-border-width: 1px;
-  --launcher-window-radius: 18px;
-  --launcher-window-opacity: 96%;
-  --launcher-window-blur: 18px;
-  --launcher-window-shadow-opacity: 0.45;
-  --launcher-wallpaper-image: none;
-  --launcher-wallpaper-opacity: 0;
-  --launcher-search-bg: #161f39;
-  --launcher-search-border: #66728f;
-  --launcher-search-border-width: 1px;
-  --launcher-search-border-style: solid;
-  --launcher-search-width: 720px;
-  --launcher-search-side-gap: 12px;
-  --launcher-search-left-padding: 18px;
-  --launcher-search-vertical-gap: 9px;
-  --launcher-search-text: #f7f8ff;
-  --launcher-search-font-size: 20px;
-  --launcher-search-row-min-height: 74px;
-  --launcher-accent: #8a78ff;
-  --launcher-result-bg: transparent;
-  --launcher-result-primary: #f1f3ff;
-  --launcher-result-secondary: #77839f;
-  --launcher-result-primary-size: 13px;
-  --launcher-result-secondary-size: 10px;
-  --launcher-result-height: 58px;
-  --launcher-selected-bg: #302b63;
-  --launcher-selected-primary: #ffffff;
-  --launcher-selected-secondary: #c8d2eb;
-  --launcher-selected-primary-size: 13px;
-  --launcher-selected-secondary-size: 10px;
-  --launcher-icon-size: 32px;
-}
-
-:root[data-theme="paper"] {
-  --page: #e9e5dd;
-  --surface: #f8f5ee;
-  --surface-strong: #ffffff;
-  --field: #eee9df;
-  --text: #272b35;
-  --muted: #596378;
-  --subtle: #70778a;
-  --line: rgba(71, 77, 91, 0.18);
-}
-
-:root[data-theme="forest"] {
-  --page: #071610;
-  --surface: #0b1f17;
-  --surface-strong: #102b20;
-  --field: #142f25;
-  --text: #eefaf3;
-  --muted: #91b5a2;
-  --subtle: #668b78;
-  --line: rgba(121, 170, 143, 0.17);
 }
 
 * {
@@ -105,6 +30,7 @@ button {
 }
 
 .window-stage {
+  color: var(--launcher-result-primary);
   position: relative;
   width: 100%;
   height: 100%;
@@ -176,7 +102,6 @@ button {
 }
 
 .search-box:focus-within {
-  border-color: var(--launcher-search-border);
   box-shadow: inset 0 1px 12px rgba(0, 0, 0, 0.18), 0 0 0 3px color-mix(in srgb, var(--launcher-accent) 18%, transparent);
 }
 
@@ -217,7 +142,7 @@ button {
   height: 28px;
   border: 0;
   border-radius: 8px;
-  color: #7e8aa6;
+  color: var(--launcher-result-secondary);
   background: transparent;
   font-size: 20px;
   cursor: pointer;
@@ -260,7 +185,7 @@ button {
   justify-content: space-between;
   gap: 12px;
   padding: 2px 18px 8px;
-  border-bottom: 1px solid rgba(132, 145, 182, 0.12);
+  border-bottom: 1px solid color-mix(in srgb, var(--launcher-window-border) 72%, transparent);
 }
 
 .provider-copy {
@@ -272,13 +197,13 @@ button {
 }
 
 .provider-copy strong {
-  color: #bdc7df;
+  color: var(--launcher-result-secondary);
   font-weight: 620;
 }
 
 .provider-copy > span:last-child {
   overflow: hidden;
-  color: #687590;
+  color: var(--launcher-result-secondary);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -305,14 +230,14 @@ button {
 .index-button {
   flex: 0 0 auto;
   border: 0;
-  color: #74819e;
+  color: var(--launcher-result-secondary);
   background: transparent;
   font-size: 10px;
   cursor: pointer;
 }
 
 .index-button:hover {
-  color: #b9c3dc;
+  color: var(--launcher-result-primary);
 }
 
 .results {
@@ -391,8 +316,7 @@ button {
 }
 
 .path-result-icon { width: 70%; height: 70%; }
-.result-icon.directory,
-.result-icon.folder { color: #f6c45f; background: color-mix(in srgb, #d99a2c 16%, var(--launcher-search-bg)); }
+.result-icon.directory { color: #f6c45f; background: color-mix(in srgb, #d99a2c 16%, var(--launcher-search-bg)); }
 .result-icon.file { color: color-mix(in srgb, var(--launcher-result-secondary) 88%, white); background: color-mix(in srgb, var(--launcher-search-bg) 90%, var(--launcher-window-bg)); }
 .result-icon.calculator { background: linear-gradient(145deg, #2eb58e, #217a6d); }
 .result-icon.script { background: linear-gradient(145deg, #3d87be, #315d9e); font-size: 10px; }
@@ -458,10 +382,7 @@ button {
 .result-badge {
   margin-left: 12px;
   padding: 3px 7px;
-  border: 1px solid rgba(130, 144, 184, 0.16);
   border-radius: 6px;
-  color: #8490ad;
-  font-size: 9px;
 }
 
 .result > kbd {
@@ -474,17 +395,19 @@ button {
   display: none;
 }
 
-kbd {
+.launcher kbd {
   display: inline-grid;
   min-width: 22px;
   height: 20px;
   place-items: center;
   padding: 0 5px;
-  border: 1px solid rgba(147, 159, 193, 0.2);
-  border-bottom-color: rgba(147, 159, 193, 0.34);
   border-radius: 5px;
-  color: #8e9ab6;
-  background: rgba(70, 82, 115, 0.2);
+}
+
+.result-badge, .launcher kbd {
+  border: 1px solid color-mix(in srgb, var(--launcher-window-border) 78%, transparent);
+  background: color-mix(in srgb, var(--launcher-search-bg) 78%, transparent);
+  color: var(--launcher-result-secondary);
   font-size: 9px;
   font-family: inherit;
 }
@@ -497,7 +420,7 @@ kbd {
   justify-content: center;
   flex-direction: column;
   gap: 7px;
-  color: #626f8d;
+  color: var(--launcher-result-secondary);
 }
 
 .empty-state > span {
@@ -505,7 +428,7 @@ kbd {
 }
 
 .empty-state strong {
-  color: #8b97b2;
+  color: var(--launcher-result-primary);
   font-size: 13px;
 }
 
@@ -520,8 +443,8 @@ kbd {
   flex-wrap: wrap;
   gap: 14px;
   padding: 8px 16px;
-  border-top: 1px solid rgba(132, 145, 182, 0.12);
-  color: #687590;
+  border-top: 1px solid color-mix(in srgb, var(--launcher-window-border) 72%, transparent);
+  color: var(--launcher-result-secondary);
   font-size: 9px;
 }
 
@@ -561,7 +484,7 @@ kbd {
 
 .hotkey {
   gap: 6px;
-  color: #78849e;
+  color: var(--launcher-result-secondary);
   white-space: nowrap;
 }
 
@@ -588,74 +511,6 @@ kbd {
   font-size: 10px;
 }
 
-/* Theme variables intentionally override the static fallback palette above. */
-html,
-body,
-#root {
-  background: transparent;
-}
-
-.window-stage {
-  color: var(--launcher-result-primary);
-}
-
-.settings-stage {
-  color: var(--settings-primary-text, var(--text));
-}
-
-.settings-stage {
-  background: var(--settings-window-bg, var(--page));
-}
-
-.launcher {
-  border-color: var(--launcher-window-border);
-  background-color: color-mix(in srgb, var(--launcher-window-bg) var(--launcher-window-opacity), transparent);
-}
-
-.search-box {
-  border-color: var(--launcher-search-border);
-  background: var(--launcher-search-bg);
-}
-
-.search-box:focus-within {
-  border-color: var(--launcher-search-border);
-}
-
-.search-box input {
-  color: var(--launcher-search-text);
-}
-
-.search-box svg,
-.provider-copy > span:last-child,
-.index-button,
-.launcher > footer,
-.hotkey {
-  color: var(--launcher-result-secondary);
-}
-
-.provider-row,
-.launcher > footer {
-  border-color: color-mix(in srgb, var(--launcher-window-border) 72%, transparent);
-}
-
-.provider-copy strong,
-.result-badge,
-kbd,
-.clear-button {
-  color: var(--launcher-result-secondary);
-}
-
-.result-badge,
-kbd {
-  border-color: color-mix(in srgb, var(--launcher-window-border) 78%, transparent);
-  background: color-mix(in srgb, var(--launcher-search-bg) 78%, transparent);
-}
-
-.result.selected {
-  border-color: color-mix(in srgb, var(--launcher-selected-primary) 34%, transparent);
-  background: var(--launcher-selected-bg);
-}
-
 /* Neutral palettes retain native application artwork but remove coloured
    decoration from Suo-owned result glyphs and status indicators. */
 :root[data-launcher-neutral-chrome="true"] .launcher .result-icon:not(.native-icon):not(.error) {
@@ -677,6 +532,7 @@ kbd {
 .launcher > footer { grid-row:4; }
 :root[data-launcher-show-provider-status="false"] .launcher > .provider-row,
 :root[data-launcher-show-footer-hints="false"] .launcher > footer { display:none; }
+:root[data-launcher-neutral-chrome="true"] .search-box,
 :root[data-launcher-search-border-enabled="false"] .search-box,
 :root[data-launcher-search-border-enabled="false"] .search-box:focus-within { box-shadow:none; }
 

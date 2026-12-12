@@ -101,6 +101,7 @@ pub struct SearchResponse {
     pub query: String,
     pub provider: String,
     pub provider_detail: String,
+    pub uses_app_catalog: bool,
     pub hotkey_status: String,
     pub indexing: bool,
     pub indexed_file_count: usize,

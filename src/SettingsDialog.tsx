@@ -14,24 +14,14 @@ type SettingsDialogProps = {
 
 export default function SettingsDialog({ open, title, onClose, children, className = "", footer, closeLabel = appearanceRedesign.close }: SettingsDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
-  const returnFocusRef = useRef<HTMLElement | null>(null);
   const titleId = useId();
 
   useEffect(() => {
     const dialog = dialogRef.current;
-    if (!dialog) return;
-    if (open && !dialog.open) {
-      returnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      dialog.showModal();
-      (dialog.querySelector<HTMLElement>("[data-dialog-autofocus]") ?? dialog.querySelector<HTMLElement>("[autofocus]") ?? dialog.querySelector<HTMLElement>("input, button"))?.focus();
-    } else if (!open && dialog.open) {
-      dialog.close();
-      returnFocusRef.current?.focus();
-    }
-    return () => {
-      if (dialog.open) dialog.close();
-      returnFocusRef.current?.focus();
-    };
+    if (!dialog || !open) return;
+    dialog.showModal();
+    dialog.querySelector<HTMLElement>("[data-dialog-autofocus]")?.focus();
+    return () => dialog.close();
   }, [open]);
 
   return <dialog ref={dialogRef} className={`settings-dialog ${className}`} aria-labelledby={titleId} onCancel={(event) => { event.preventDefault(); onClose(); }}>

@@ -20,7 +20,7 @@ test("appearance chooser spans both columns with compact tabs and a theme thumbn
   await expect(chooser.locator(".appearance-theme-copy small")).toHaveText("正在预览");
   await expect(chooser.locator(".appearance-theme-copy strong")).toHaveText("午夜");
   await expect(chooser.locator(".appearance-theme-identity > span")).toHaveText("内置");
-  await expect(chooser.locator(".appearance-theme-actions small")).toHaveText("5 款皮肤");
+  await expect(chooser.locator(".appearance-theme-actions small")).toHaveText("6 款皮肤");
   await expect(chooser.locator(".appearance-theme-thumbnail > *")).toHaveCount(3);
 
   const layout = await page.locator(".appearance-editor").evaluate((editor) => {
@@ -62,14 +62,14 @@ test("theme browsing updates preview while active name waits for Apply in each s
   await expect.poll(() => page.evaluate(() => window.__suoMock.config.launcherTheme.theme)).toBe("paper");
 
   await page.getByRole("tab", { name: "设置界面皮肤" }).click();
-  await expect(page.locator(".appearance-active-theme")).toHaveText("当前使用：森林");
-  await expect(page.locator(".appearance-theme-copy strong")).toHaveText("森林");
+  await expect(page.locator(".appearance-active-theme")).toHaveText("当前使用：石墨");
+  await expect(page.locator(".appearance-theme-copy strong")).toHaveText("石墨");
   await page.getByRole("button", { name: "更换皮肤" }).click();
   dialog = page.getByRole("dialog", { name: "皮肤库" });
   await dialog.getByRole("button", { name: /Test Settings/ }).click();
   await expect(page.locator(".appearance-theme-copy strong")).toHaveText("Test Settings");
   await expect(page.locator(".appearance-theme-identity > span")).toHaveText("自定义");
-  await expect(page.locator(".appearance-active-theme")).toHaveText("当前使用：森林");
+  await expect(page.locator(".appearance-active-theme")).toHaveText("当前使用：石墨");
   await expect(page.locator(".appearance-theme-actions small")).toHaveText("5 款皮肤");
 });
 

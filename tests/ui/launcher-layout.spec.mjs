@@ -132,3 +132,69 @@ test("first result remains clickable at the minimum expanded height", async ({pa
   await page.setViewportSize({width: 720, height: 520});
   await expect(page.locator(".launcher > footer")).toBeVisible();
 });
+
+test("catalog updates never rerun an immediate script, clearing restores focus", async ({page}) => {
+  await installMockBridge(page, {windowLabel:"main"});
+  await page.goto("/");
+  const input = page.locator(".search-box input");
+  await input.fill("sample hello");
+  await expect.poll(() => page.evaluate(() => window.__suoMock.calls.filter(c =>
+    c.command === "search_launcher" && c.args.query === "sample hello").length)).toBe(1);
+  await page.evaluate(() => window.__suoMock.emit("application-catalog-updated"));
+  await page.getByRole("button", {name:"清空搜索"}).click();
+  await expect(input).toBeFocused();
+  expect(await page.evaluate(() => window.__suoMock.calls.filter(c =>
+    c.command === "search_launcher" && c.args.query === "sample hello").length)).toBe(1);
+});
+
+test("a delayed activation cannot replace results from newer input", async ({page}) => {
+  const item = {id:"sample", kind:"script", title:"Sample", subtitle:"", badge:"", action:{type:"runScript", commandId:"sample-script", args:[]}};
+  await installMockBridge(page, {windowLabel:"main",searchResults:[item]});
+  await page.goto("/");
+  await page.evaluate(() => {
+    window.__suoMock.activation = new Promise(resolve => { window.finishActivation = resolve; });
+  });
+  const input = page.locator(".search-box input");
+  await input.fill("sample");
+  await page.getByRole("option").click();
+  await input.fill("changed");
+  await page.evaluate(() => window.finishActivation({title:"stale", id:"stale", kind:"script", action:{type:"none"}}));
+  await expect(page.getByText("stale")).toHaveCount(0);
+  await expect(input).toHaveValue("changed");
+});
+
+test("simple black is a 720 by 74 compact search field that expands on input", async ({page}, info) => {
+  const config = fixtureConfig();
+  config.launcher.compactWhenEmpty = true;
+  config.launcherTheme = {theme:"simple", accentColor:"#707070", customThemes:[]};
+  await page.setViewportSize({width:720, height:74});
+  await installMockBridge(page, {config, windowLabel:"main", searchResults});
+  await page.goto("/");
+  const box = page.locator(".search-box");
+  await expect(page.locator(".launcher")).toHaveClass(/compact-empty/);
+  await expect(box).toHaveCSS("border-top-width", "3px");
+  await expect(box).toHaveCSS("background-color", "rgb(0, 0, 0)");
+  await expect(box.locator("input")).toHaveCSS("font-size", "24px");
+  await expect(box.locator(".brand-button")).toBeHidden();
+  await expect(box.locator(".search-icon")).toBeHidden();
+  expect(await box.boundingBox()).toEqual({x:10,y:9,width:700,height:56});
+  await expect(page.locator(".launcher")).toHaveCSS("border-top-width", "0px");
+  const png = await page.screenshot({path:info.outputPath("simple.png"), omitBackground:true});
+  const alpha = await page.evaluate(async data => {
+    const image = new Image();
+    image.src = "data:image/png;base64," + data;
+    await image.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = image.width;
+    canvas.height = image.height;
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(image, 0, 0);
+    return [[0,0], [0,73], [719,0], [719,73], [360,0]].map(([x,y]) => ctx.getImageData(x,y,1,1).data[3]);
+  }, png.toString("base64"));
+  expect(alpha).toEqual([0, 0, 0, 0, 255]);
+  await page.setViewportSize({width:720, height:520});
+  await box.locator("input").fill("weixin");
+  await expect(page.getByRole("option")).toHaveCount(2);
+  await expect(page.locator(".launcher > footer")).toBeHidden();
+  await expect(page.locator(".provider-row")).toBeHidden();
+});

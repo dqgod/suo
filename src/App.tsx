@@ -4,12 +4,12 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useCallback, useEffect, useRef, useState } from "react";
 import "./App.css";
 import Settings from "./Settings";
-import { SuoIcon, type SettingsIconStyle } from "./SuoIcon";
+import { SuoIcon } from "./SuoIcon";
 import {
   AppConfig,
   applyLauncherAppearance,
+  applySettingsAppearance,
   loadAppConfig,
-  ScriptCommandConfig,
 } from "./config";
 import { zhCN } from "./i18n/zh-CN";
 
@@ -53,6 +53,7 @@ type SearchResponse = {
   query: string;
   provider: string;
   providerDetail: string;
+  usesAppCatalog: boolean;
   hotkeyStatus: string;
   indexing: boolean;
   indexedFileCount: number;
@@ -79,6 +80,7 @@ const initialResponse: SearchResponse = {
   query: "",
   provider: zhCN.loading,
   providerDetail: zhCN.preparingIndex,
+  usesAppCatalog: false,
   hotkeyStatus: zhCN.registeringHotkey,
   indexing: true,
   indexedFileCount: 0,
@@ -86,55 +88,17 @@ const initialResponse: SearchResponse = {
   results: [],
 };
 
-const defaultEmptyQueryDebounceMs = 0;
-const defaultNonEmptyQueryDebounceMs = 50;
 const pendingFeedbackDelayMs = 250;
-const minimumQueryDebounceMs = 0;
-const maximumQueryDebounceMs = 60_000;
-const minimumScriptDebounceMs = 20;
-const maximumScriptDebounceMs = 60_000;
 
-function boundedQueryDebounceMs(value: number, fallback: number) {
-  if (!Number.isFinite(value)) return fallback;
-  return Math.min(
-    maximumQueryDebounceMs,
-    Math.max(minimumQueryDebounceMs, Math.trunc(value)),
-  );
-}
-
-function queryDebounceMs(
-  query: string,
-  commands: ScriptCommandConfig[],
-  emptyQueryDebounceMs: number,
-  nonEmptyQueryDebounceMs: number,
-) {
-  if (query.length === 0) {
-    return boundedQueryDebounceMs(emptyQueryDebounceMs, defaultEmptyQueryDebounceMs);
-  }
-  const keyword = query.trim().split(/\s+/, 1)[0]?.toLowerCase();
-  if (!keyword) {
-    return boundedQueryDebounceMs(
-      nonEmptyQueryDebounceMs,
-      defaultNonEmptyQueryDebounceMs,
-    );
-  }
-  const command = commands.find((candidate) => (
-    candidate.enabled &&
-    candidate.immediate &&
-    [candidate.keyword, ...candidate.aliases].some(
-      (value) => value.toLowerCase() === keyword,
-    )
-  ));
-  if (!command || !Number.isFinite(command.debounceMs)) {
-    return boundedQueryDebounceMs(
-      nonEmptyQueryDebounceMs,
-      defaultNonEmptyQueryDebounceMs,
-    );
-  }
-  return Math.min(
-    maximumScriptDebounceMs,
-    Math.max(minimumScriptDebounceMs, command.debounceMs),
-  );
+function queryDebounceMs(query: string, config: AppConfig) {
+  const { emptyQueryDebounceMs, nonEmptyQueryDebounceMs } = config.launcher;
+  const keyword = query.trim().split(/\s+/, 1)[0].toLowerCase();
+  const script = keyword && config.scriptCommands.find(item =>
+    item.enabled && item.immediate && [item.keyword, ...item.aliases].some(key => key.toLowerCase() === keyword));
+  const delay = script && Number.isFinite(script.debounceMs)
+    ? Math.max(20, script.debounceMs)
+    : query ? nonEmptyQueryDebounceMs : emptyQueryDebounceMs;
+  return Number.isFinite(delay) ? Math.max(0, Math.min(60000, Math.trunc(delay))) : query ? 50 : 0;
 }
 
 const kindIcons: Partial<Record<ResultKind, string>> = {
@@ -149,20 +113,9 @@ const kindIcons: Partial<Record<ResultKind, string>> = {
   error: "!",
 };
 
-function configuredIconDataUrl(value: unknown) {
-  return typeof value === "string"
-    && value.length <= 350_000
-    && /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(value)
-    ? value
-    : null;
-}
-
-function configuredResultImageDataUrl(value: unknown) {
-  return typeof value === "string"
-    && value.length <= 700_000
-    && /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(value)
-    ? value
-    : null;
+function localImage(value: unknown, maxLength: number) {
+  return typeof value === "string" && value.length <= maxLength
+    && /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(value) ? value : null;
 }
 
 function PathResultIcon({ kind }: { kind: ResultKind }) {
@@ -277,7 +230,7 @@ function ResultIcon({
   result: SearchResult;
   launcherVisible: boolean;
 }) {
-  const configuredIcon = configuredIconDataUrl(result.iconDataUrl);
+  const configuredIcon = localImage(result.iconDataUrl, 350_000);
   const appResultId = !configuredIcon && result.kind === "app" ? result.id : null;
   const containerRef = useRef<HTMLSpanElement>(null);
   const [inViewport, setInViewport] = useState(false);
@@ -335,29 +288,24 @@ function ResultIcon({
 }
 
 function Launcher() {
-  const [query, setQuery] = useState("");
+  const [input, setInput] = useState({ value: "" });
+  const query = input.value;
   const [response, setResponse] = useState<SearchResponse>(initialResponse);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [message, setMessage] = useState("");
   const [composing, setComposing] = useState(false);
   const [launcherVisible, setLauncherVisible] = useState(false);
-  const [compactWhenEmpty, setCompactWhenEmpty] = useState(false);
-  const [settingsIconStyle, setSettingsIconStyle] = useState<SettingsIconStyle>("transparentColor");
-  const [configReady, setConfigReady] = useState(false);
-  const [appearanceLayoutRevision, setAppearanceLayoutRevision] = useState(0);
+  const [config, setConfig] = useState<AppConfig | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const selectedResultRef = useRef<HTMLButtonElement>(null);
   const requestId = useRef(0);
   const queryRef = useRef("");
-  const completedRequestIdRef = useRef(-1);
   const actionEpochRef = useRef(0);
   const activationReadyRef = useRef(false);
   const preserveCancellationRef = useRef<number | null>(null);
-  const keepLastInputRef = useRef(false);
-  const emptyQueryDebounceMsRef = useRef(defaultEmptyQueryDebounceMs);
-  const nonEmptyQueryDebounceMsRef = useRef(defaultNonEmptyQueryDebounceMs);
-  const scriptCommandsRef = useRef<ScriptCommandConfig[]>([]);
-  const configRevisionRef = useRef(0);
+  const configRef = useRef<AppConfig | null>(null);
+  const catalogRevision = useRef(0);
+  const usesCatalog = useRef(false);
   const compactDesiredRef = useRef(false);
   const resizeQueueRef = useRef<Promise<void>>(Promise.resolve());
   const pendingFeedbackTimerRef = useRef<number | null>(null);
@@ -380,11 +328,8 @@ function Launcher() {
   const updateQuery = useCallback((value: string) => {
     preserveCancellationRef.current = null;
     queryRef.current = value;
-    setQuery(value);
-    // Keep the last completed frame visible while the debounce timer and the
-    // next provider request are pending. Replacing it with a transient loading
-    // frame on every keystroke makes normal typing visibly alternate between
-    // two layouts. Slow providers still get feedback after a short delay.
+    setInput({ value });
+    // Keep the previous results visible but inactive until a slow query needs feedback.
     clearPendingFeedback();
     pendingFeedbackTimerRef.current = window.setTimeout(() => {
       pendingFeedbackTimerRef.current = null;
@@ -396,12 +341,12 @@ function Launcher() {
         results: [],
       }));
     }, pendingFeedbackDelayMs);
-    const cancellation = cancelPending();
-    void cancellation.promise.catch(() => undefined);
+    void cancelPending().promise.catch(() => undefined);
   }, [cancelPending, clearPendingFeedback]);
 
   const search = useCallback(async (value: string) => {
     const currentRequest = ++requestId.current;
+    const catalog = catalogRevision.current;
     activationReadyRef.current = false;
     try {
       const next = await invoke<SearchResponse>("search_launcher", {
@@ -409,10 +354,14 @@ function Launcher() {
         generation: currentRequest,
       });
       if (currentRequest === requestId.current) {
+        usesCatalog.current = next.usesAppCatalog;
+        if (next.usesAppCatalog && catalog !== catalogRevision.current) {
+          void search(value);
+          return;
+        }
         clearPendingFeedback();
         actionEpochRef.current = next.actionEpoch;
         activationReadyRef.current = true;
-        completedRequestIdRef.current = currentRequest;
         setResponse(next);
         setSelectedIndex(0);
         setMessage("");
@@ -428,82 +377,50 @@ function Launcher() {
   useEffect(() => {
     let disposed = false;
     const applyConfig = (config: AppConfig) => {
-      keepLastInputRef.current = config.launcher.keepLastInput;
-      scriptCommandsRef.current = config.scriptCommands;
-      setCompactWhenEmpty(config.launcher.compactWhenEmpty);
-      setSettingsIconStyle(config.settingsIconStyle);
-      emptyQueryDebounceMsRef.current = config.launcher.emptyQueryDebounceMs;
-      nonEmptyQueryDebounceMsRef.current = config.launcher.nonEmptyQueryDebounceMs;
+      configRef.current = config;
       applyLauncherAppearance(config.launcherTheme, config.launcher);
-      setAppearanceLayoutRevision((current) => current + 1);
-      setConfigReady(true);
+      setConfig(config);
     };
-    const updated = listen<AppConfig>("app-config-updated", (event) => {
+    let receivedUpdate = false;
+    const updated = listen<AppConfig>("app-config-updated", event => {
       if (disposed) return;
-      configRevisionRef.current += 1;
+      receivedUpdate = true;
       applyConfig(event.payload);
     });
-    const loadInitialConfig = async () => {
-      try {
-        await updated;
-      } catch (error) {
-        if (!disposed) setMessage(String(error));
-      }
-      if (disposed) return;
-      const loadRevision = configRevisionRef.current;
-      try {
-        const view = await loadAppConfig();
-        if (disposed || loadRevision !== configRevisionRef.current) return;
+    void updated.catch(error => { if (!disposed) setMessage(String(error)); })
+      .then(() => loadAppConfig()).then(view => {
+        if (disposed || receivedUpdate) return;
         applyConfig(view.config);
         if (view.configLoadWarning) setMessage(view.configLoadWarning);
-      } catch (error) {
-        if (!disposed && loadRevision === configRevisionRef.current) {
-          setMessage(String(error));
-        }
-      }
-    };
-    void loadInitialConfig();
+      }).catch(error => { if (!disposed && !receivedUpdate) setMessage(String(error)); });
     const providersUpdated = listen("provider-config-updated", () => {
       // Provider edits invalidate the meaning of the current command. Clear it
       // instead of re-running a translation or immediate script as a side effect.
-      const wasEmpty = queryRef.current === "";
       updateQuery("");
-      // An empty query is side-effect free and normally shows the default app
-      // list. setQuery("") is a no-op here, so refresh it explicitly.
-      if (wasEmpty) void search("");
     });
     const applicationCatalogUpdated = listen("application-catalog-updated", () => {
-      // Windows discovers packaged/MSIX applications in the background so
-      // startup and hotkey registration stay fast. Refresh the current query
-      // once those results become available.
-      void search(queryRef.current);
+      // A catalog refresh must never bypass debounce or replay an immediate
+      // script, translation or command. In-flight local queries retry above.
+      catalogRevision.current++;
+      if (usesCatalog.current && activationReadyRef.current) void search(queryRef.current);
     });
     return () => {
       disposed = true;
-      void updated.then((unlisten) => unlisten(), () => undefined);
-      void providersUpdated.then((unlisten) => unlisten(), () => undefined);
-      void applicationCatalogUpdated.then(
-        (unlisten) => unlisten(),
-        () => undefined,
-      );
+      for (const off of [updated, providersUpdated, applicationCatalogUpdated]) {
+        void off.then(unlisten => unlisten(), () => undefined);
+      }
     };
   }, [search, updateQuery]);
 
+  const configReady = !!config;
   useEffect(() => {
-    if (composing || !configReady) return;
-    const timer = window.setTimeout(
-      () => void search(query),
-      queryDebounceMs(
-        query,
-        scriptCommandsRef.current,
-        emptyQueryDebounceMsRef.current,
-        nonEmptyQueryDebounceMsRef.current,
-      ),
-    );
+    const current = configRef.current;
+    if (composing || !current) return;
+    const timer = window.setTimeout(() => void search(input.value), queryDebounceMs(input.value, current));
     return () => window.clearTimeout(timer);
-  }, [composing, configReady, query, search]);
+  }, [composing, configReady, input, search]);
 
-  const compactEmpty = compactWhenEmpty && query.length === 0;
+  const compactEmpty = !!config?.launcher.compactWhenEmpty && !query;
 
   useEffect(() => {
     if (launcherVisible && !compactEmpty) {
@@ -512,10 +429,10 @@ function Launcher() {
   }, [compactEmpty, launcherVisible, response.results, selectedIndex]);
 
   useEffect(() => {
+    if (!config) return;
     const requested = compactEmpty;
     compactDesiredRef.current = requested;
     resizeQueueRef.current = resizeQueueRef.current
-      .catch(() => undefined)
       .then(async () => {
         if (compactDesiredRef.current !== requested) return;
         await invoke("set_launcher_compact", { compact: requested });
@@ -523,7 +440,7 @@ function Launcher() {
       .catch((error) => {
         if (compactDesiredRef.current === requested) setMessage(String(error));
       });
-  }, [appearanceLayoutRevision, compactEmpty]);
+  }, [config, compactEmpty]);
 
   useEffect(() => {
     const shown = listen("launcher-shown", () => {
@@ -532,45 +449,23 @@ function Launcher() {
     });
     const hidden = listen("launcher-hidden", () => {
       setLauncherVisible(false);
-      const queryCompleted = completedRequestIdRef.current === requestId.current;
-      if (
-        keepLastInputRef.current &&
-        (queryCompleted || preserveCancellationRef.current !== null)
-      ) {
-        if (queryCompleted && preserveCancellationRef.current === null) {
-          const cancellation = cancelPending();
-          preserveCancellationRef.current = cancellation.generation;
-          void cancellation.promise
-            .then((status) => {
-              if (
-                requestId.current !== cancellation.generation ||
-                preserveCancellationRef.current !== cancellation.generation
-              ) return;
-              actionEpochRef.current = status.actionEpoch;
-              activationReadyRef.current = true;
-              completedRequestIdRef.current = cancellation.generation;
-              setResponse((current) => ({
-                ...current,
-                actionEpoch: status.actionEpoch,
-              }));
-            })
-            .catch((error) => {
-              if (
-                requestId.current === cancellation.generation &&
-                preserveCancellationRef.current === cancellation.generation
-              ) {
-                completedRequestIdRef.current = -1;
-                setMessage(String(error));
-              }
-            })
-            .finally(() => {
-              if (preserveCancellationRef.current === cancellation.generation) {
-                preserveCancellationRef.current = null;
-              }
-            });
-        }
-      } else {
+      setComposing(false);
+      if (configRef.current?.launcher.keepLastInput && preserveCancellationRef.current !== null) return;
+      if (!configRef.current?.launcher.keepLastInput || !activationReadyRef.current) {
         updateQuery("");
+      } else {
+        const { generation, promise } = cancelPending();
+        preserveCancellationRef.current = generation;
+        void promise.then(({actionEpoch}) => {
+          if (requestId.current !== generation) return;
+          actionEpochRef.current = actionEpoch;
+          activationReadyRef.current = true;
+          setResponse(current => ({ ...current, actionEpoch }));
+        }).catch(error => {
+          if (requestId.current === generation) setMessage(String(error));
+        }).finally(() => {
+          if (preserveCancellationRef.current === generation) preserveCancellationRef.current = null;
+        });
       }
       setSelectedIndex(0);
       setMessage("");
@@ -590,26 +485,18 @@ function Launcher() {
   useEffect(() => {
     if (!response.indexing) return;
     const timer = window.setInterval(() => {
+      if (!activationReadyRef.current) return;
       const polledQuery = queryRef.current;
       const polledRequest = requestId.current;
       const polledProvider = response.provider;
       void invoke<IndexStatus>("get_index_status")
         .then((status) => {
-          if (
-            response.indexing &&
-            !status.indexing &&
-            polledProvider.includes("限定目录索引") &&
-            polledRequest === requestId.current &&
-            polledQuery === queryRef.current
-          ) {
+          if (polledRequest !== requestId.current) return;
+          if (!status.indexing && polledProvider.includes("限定目录索引")) {
             void search(polledQuery);
             return;
           }
-          setResponse((current) => ({
-            ...current,
-            indexing: status.indexing,
-            indexedFileCount: status.indexedFileCount,
-          }));
+          setResponse(current => ({ ...current, ...status }));
         })
         .catch((error) => setMessage(String(error)));
     }, 1000);
@@ -631,11 +518,12 @@ function Launcher() {
 
   const activate = useCallback(
     async (result: SearchResult, keepOpen = false) => {
+      const request = requestId.current;
       try {
         if (!activationReadyRef.current) return;
         if (result.action.type === "copyText") {
           await navigator.clipboard.writeText(result.action.text);
-          setMessage(zhCN.copied);
+          if (request === requestId.current) setMessage(zhCN.copied);
           return;
         }
         if (result.action.type === "none") return;
@@ -644,6 +532,7 @@ function Launcher() {
           keepOpen,
           actionEpoch: actionEpochRef.current,
         });
+        if (request !== requestId.current) return;
         if (output) {
           setResponse((current) => ({ ...current, results: [output] }));
           setSelectedIndex(0);
@@ -651,7 +540,7 @@ function Launcher() {
         }
         if (!keepOpen) await hide();
       } catch (error) {
-        setMessage(String(error));
+        if (request === requestId.current) setMessage(String(error));
       }
     },
     [hide],
@@ -664,34 +553,27 @@ function Launcher() {
       void hide();
       return;
     }
-    if (event.key === "ArrowDown") {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
-      setSelectedIndex((index) => {
-        if (!response.results.length) return 0;
-        return Math.min(index + 1, response.results.length - 1);
-      });
-      return;
-    }
-    if (event.key === "ArrowUp") {
-      event.preventDefault();
-      setSelectedIndex((index) => Math.max(index - 1, 0));
+      const step = event.key === "ArrowDown" ? 1 : -1;
+      setSelectedIndex(index => Math.max(0, Math.min(index + step, response.results.length - 1)));
       return;
     }
     if (event.key === "Enter") {
       event.preventDefault();
-      if (!activationReadyRef.current || response.query !== query.trim()) return;
+      if (event.repeat || !activationReadyRef.current || response.query !== query.trim()) return;
       const result = response.results[selectedIndex];
       if (result) void activate(result, event.shiftKey);
     }
   };
 
   const rebuildIndex = async () => {
-    const status = await invoke<IndexStatus>("rebuild_file_index");
-    setResponse((current) => ({
-      ...current,
-      indexing: status.indexing,
-      indexedFileCount: status.indexedFileCount,
-    }));
+    try {
+      const status = await invoke<IndexStatus>("rebuild_file_index");
+      setResponse(current => ({ ...current, ...status }));
+    } catch (error) {
+      setMessage(String(error));
+    }
   };
 
   return (
@@ -724,7 +606,7 @@ function Launcher() {
             aria-label={zhCN.searchPlaceholder}
           />
           {query && (
-            <button className="clear-button" type="button" onClick={() => updateQuery("")}>
+            <button className="clear-button" type="button" aria-label={zhCN.clearQuery} onClick={() => { updateQuery(""); inputRef.current?.focus(); }}>
               ×
             </button>
           )}
@@ -735,7 +617,7 @@ function Launcher() {
             aria-label={zhCN.openSettings}
             onClick={() => void openSettings()}
           >
-            <SuoIcon className="brand-button-icon" iconStyle={settingsIconStyle} />
+            <SuoIcon className="brand-button-icon" iconStyle={config?.settingsIconStyle} />
           </button>
         </div>
 
@@ -747,7 +629,7 @@ function Launcher() {
                 <strong>{response.provider}</strong>
                 <span>{response.providerDetail}</span>
               </div>
-              <button className="index-button" type="button" onClick={() => void rebuildIndex()}>
+              <button className="index-button" disabled={response.indexing} type="button" onClick={() => void rebuildIndex()}>
                 {zhCN.rebuildIndex}
               </button>
             </div>
@@ -755,19 +637,19 @@ function Launcher() {
             <div className="results" role="listbox" aria-label={zhCN.results}>
               {response.results.map((result, index) => (
                 <button
-                  className={`result ${index === selectedIndex ? "selected" : ""} ${configuredResultImageDataUrl(result.resultImageDataUrl) ? "with-result-image" : ""}`}
+                  className={`result ${index === selectedIndex ? "selected" : ""} ${localImage(result.resultImageDataUrl, 700_000) ? "with-result-image" : ""}`}
                   type="button"
                   key={result.id}
                   ref={index === selectedIndex ? selectedResultRef : undefined}
                   role="option"
                   aria-selected={index === selectedIndex}
                   onMouseEnter={() => setSelectedIndex(index)}
-                  onClick={() => void activate(result)}
+                  onMouseDown={event => event.preventDefault()} onClick={event => void activate(result, event.shiftKey)}
                 >
                   <ResultIcon result={result} launcherVisible={launcherVisible} />
                   <span className="result-copy">
                     <strong>{result.title}</strong>
-                    {configuredResultImageDataUrl(result.resultImageDataUrl) && (
+                    {localImage(result.resultImageDataUrl, 700_000) && (
                       <img
                         className="script-result-image"
                         src={result.resultImageDataUrl}
@@ -810,8 +692,13 @@ function Launcher() {
   );
 }
 
+// Paint the same defaults while the persisted configuration is loading.
+const settingsWindow = getCurrentWindow().label === "settings";
+if (settingsWindow) applySettingsAppearance({ theme: "forest", accentColor: "", customThemes: [] });
+else applyLauncherAppearance({ theme: "simple", accentColor: "", customThemes: [] });
+
 function App() {
-  return getCurrentWindow().label === "settings" ? <Settings /> : <Launcher />;
+  return settingsWindow ? <Settings /> : <Launcher />;
 }
 
 export default App;

@@ -3,6 +3,7 @@ use std::sync::Mutex;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut};
 
+#[derive(Default)]
 struct HotkeyRecordingState {
     recording: bool,
     #[cfg(target_os = "windows")]
@@ -17,6 +18,16 @@ pub enum ShortcutDispatch {
 }
 
 impl HotkeyRecordingState {
+    #[cfg(target_os = "windows")]
+    fn begin(&mut self, already_owned: bool, acquire: impl FnOnce() -> bool) -> bool {
+        self.recording = true;
+        if already_owned || self.temporary_alt_space_guard {
+            return true;
+        }
+        self.temporary_alt_space_guard = acquire();
+        self.temporary_alt_space_guard
+    }
+
     fn dispatch(&self, shortcut: &Shortcut) -> ShortcutDispatch {
         if self.recording {
             // RegisterHotKey consumes combinations such as Alt+Space and the
@@ -26,11 +37,7 @@ impl HotkeyRecordingState {
         }
 
         #[cfg(target_os = "windows")]
-        if self.temporary_alt_space_guard
-            && parse_shortcut("alt+Space")
-                .map(|guard| guard == *shortcut)
-                .unwrap_or(false)
-        {
+        if self.temporary_alt_space_guard && *shortcut == alt_space() {
             return ShortcutDispatch::Ignore;
         }
 
@@ -66,16 +73,27 @@ pub fn normalize_shortcut(value: &str) -> Result<String, String> {
     parse_shortcut(value).map(|shortcut| shortcut.to_string())
 }
 
+#[cfg(target_os = "windows")]
+fn alt_space() -> Shortcut {
+    Shortcut::new(Some(Modifiers::ALT), Code::Space)
+}
+
+fn registration_error(shortcut: Shortcut) -> String {
+    format!(
+        "{} 注册失败，请检查是否被占用或换一个组合键",
+        display_shortcut(shortcut)
+    )
+}
+
 pub fn register_initial(app: &AppHandle, value: &str) -> String {
-    let label = shortcut_label(value).unwrap_or_else(|_| value.trim().to_string());
-    match parse_shortcut(value).and_then(|shortcut| {
-        app.global_shortcut()
-            .register(shortcut)
-            .map_err(|error| error.to_string())
-    }) {
-        Ok(()) => format!("{label} 已就绪"),
-        Err(error) => format!("{label} 注册失败：{error}"),
-    }
+    parse_shortcut(value)
+        .and_then(|shortcut| {
+            app.global_shortcut()
+                .register(shortcut)
+                .map(|_| format!("{} 已就绪", display_shortcut(shortcut)))
+                .map_err(|_| registration_error(shortcut))
+        })
+        .unwrap_or_else(|error| error)
 }
 
 pub fn dispatch_shortcut(shortcut: &Shortcut) -> ShortcutDispatch {
@@ -94,9 +112,8 @@ pub fn stop_recording(_app: &AppHandle) -> Result<(), String> {
     state.recording = false;
     #[cfg(target_os = "windows")]
     if state.temporary_alt_space_guard {
-        let guard = parse_shortcut("alt+Space")?;
         _app.global_shortcut()
-            .unregister(guard)
+            .unregister(alt_space())
             .map_err(|error| format!("无法退出快捷键录制：{error}"))?;
         state.temporary_alt_space_guard = false;
     }
@@ -104,17 +121,14 @@ pub fn stop_recording(_app: &AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn set_hotkey_recording(app: AppHandle, recording: bool) -> Result<(), String> {
+pub fn set_hotkey_recording(app: AppHandle, recording: bool) -> Result<bool, String> {
     if !recording {
-        return stop_recording(&app);
+        return stop_recording(&app).map(|()| true);
     }
 
     let mut state = HOTKEY_RECORDING
         .lock()
         .map_err(|_| "快捷键录制状态不可用，请重启 Suo".to_string())?;
-    if state.recording {
-        return Ok(());
-    }
 
     // Keep this focus check under the same lock as stop_recording. If the
     // window loses focus before a delayed begin command is handled, the
@@ -122,26 +136,24 @@ pub fn set_hotkey_recording(app: AppHandle, recording: bool) -> Result<(), Strin
     let settings = app
         .get_webview_window("settings")
         .ok_or_else(|| "找不到设置窗口".to_string())?;
-    if !settings.is_focused().map_err(|error| error.to_string())? {
+    if !crate::focus::settings_active(&settings).map_err(|error| error.to_string())? {
         return Err("设置窗口已失去焦点，快捷键录制未开始".into());
     }
 
-    // Alt+Space normally opens the native Windows system menu before WebView
-    // JavaScript can cancel it. Register it only while recording so Windows
-    // consumes the chord; the global handler above deliberately ignores it.
+    // Windows may reserve Alt+Space for another application. The temporary
+    // registration suppresses the system menu only when available.
     #[cfg(target_os = "windows")]
     {
-        let guard = parse_shortcut("alt+Space")?;
         let shortcuts = app.global_shortcut();
-        if !state.temporary_alt_space_guard && !shortcuts.is_registered(guard) {
-            shortcuts.register(guard).map_err(|error| {
-                format!("无法拦截 Alt+Space 系统菜单，快捷键录制未开始：{error}")
-            })?;
-            state.temporary_alt_space_guard = true;
-        }
+        Ok(state.begin(shortcuts.is_registered(alt_space()), || {
+            shortcuts.register(alt_space()).is_ok()
+        }))
     }
-    state.recording = true;
-    Ok(())
+    #[cfg(not(target_os = "windows"))]
+    {
+        state.recording = true;
+        Ok(true)
+    }
 }
 
 impl RegisteredShortcutChange {
@@ -154,12 +166,9 @@ impl RegisteredShortcutChange {
 
         let shortcuts = app.global_shortcut();
         let previous_was_registered = shortcuts.is_registered(previous);
-        shortcuts.register(next).map_err(|error| {
-            format!(
-                "快捷键 {} 注册失败：{error}；原快捷键保持不变",
-                display_shortcut(next)
-            )
-        })?;
+        shortcuts
+            .register(next)
+            .map_err(|_| registration_error(next))?;
 
         if previous_was_registered {
             if let Err(error) = shortcuts.unregister(previous) {
@@ -279,8 +288,7 @@ mod tests {
     fn recording_captures_a_registered_shortcut_instead_of_toggling() {
         let state = HotkeyRecordingState {
             recording: true,
-            #[cfg(target_os = "windows")]
-            temporary_alt_space_guard: true,
+            ..Default::default()
         };
         let shortcut = parse_shortcut("alt+Space").unwrap();
         assert_eq!(
@@ -289,13 +297,37 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn busy_alt_space_allows_other_keys_without_owning_the_guard() {
+        let mut state = HotkeyRecordingState::default();
+        assert!(!state.begin(false, || false));
+        assert!(state.recording && !state.temporary_alt_space_guard);
+        let other = parse_shortcut("control+KeyJ").unwrap();
+        assert_eq!(
+            state.dispatch(&other),
+            ShortcutDispatch::Capture(other.to_string())
+        );
+        assert!(state.begin(true, || panic!("duplicate registration")));
+        assert!(!state.temporary_alt_space_guard);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn only_a_temporary_guard_suppresses_alt_space_after_recording() {
+        let mut state = HotkeyRecordingState::default();
+        assert_eq!(
+            state.dispatch(&alt_space()),
+            ShortcutDispatch::ToggleLauncher
+        );
+        assert!(state.begin(false, || true));
+        state.recording = false;
+        assert_eq!(state.dispatch(&alt_space()), ShortcutDispatch::Ignore);
+    }
+
     #[test]
     fn an_idle_recorder_allows_the_configured_shortcut_to_toggle() {
-        let state = HotkeyRecordingState {
-            recording: false,
-            #[cfg(target_os = "windows")]
-            temporary_alt_space_guard: false,
-        };
+        let state = HotkeyRecordingState::default();
         assert_eq!(
             state.dispatch(&parse_shortcut("alt+KeyB").unwrap()),
             ShortcutDispatch::ToggleLauncher

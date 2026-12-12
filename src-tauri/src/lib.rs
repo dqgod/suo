@@ -94,10 +94,7 @@ pub fn run() {
             }
 
             let state = Arc::new(LauncherState::new());
-            state.update_preferences(
-                initial_config.launcher.close_on_blur,
-                initial_config.launcher.keep_last_input,
-            );
+            state.set_close_on_blur(initial_config.launcher.close_on_blur);
             app.manage(state.clone());
             #[cfg(target_os = "windows")]
             LauncherState::start_packaged_application_catalog(state.clone(), app.handle().clone());
@@ -141,20 +138,10 @@ pub fn run() {
                         // Accepted closes call hide_settings, which also cleans up recording/Dock.
                         let _ = event_window.emit("settings-close-requested", ());
                     }
-                    WindowEvent::Focused(false) => {
+                    // Retry cleanup on focus gain if the previous release failed.
+                    WindowEvent::Focused(_) => {
                         if let Err(error) = hotkey::stop_recording(event_window.app_handle()) {
-                            eprintln!("设置失焦时无法结束快捷键录制：{error}");
-                            let _ = event_window.emit("hotkey-recording-error", error);
-                        } else {
-                            let _ = event_window.emit("hotkey-recording-stopped", ());
-                        }
-                    }
-                    WindowEvent::Focused(true) => {
-                        // If Windows could not unregister the temporary
-                        // Alt+Space guard while focus was leaving, retry as
-                        // soon as the user returns to Settings.
-                        if let Err(error) = hotkey::stop_recording(event_window.app_handle()) {
-                            eprintln!("设置重新聚焦时仍无法结束快捷键录制：{error}");
+                            eprintln!("无法结束快捷键录制：{error}");
                             let _ = event_window.emit("hotkey-recording-error", error);
                         } else {
                             let _ = event_window.emit("hotkey-recording-stopped", ());
@@ -184,6 +171,7 @@ pub fn run() {
             config::change_config_directory,
             config::save_app_config,
             config::validate_app_config,
+            config::validate_settings_image,
             hotkey::set_hotkey_recording,
             config::set_translation_credentials,
             config::clear_translation_credentials,

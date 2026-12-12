@@ -1,4 +1,9 @@
 export const appearanceRedesign = {
+  emptyInput: "预览空输入", withResults: "预览结果",
+  compactHint: "在通用设置中开启「空输入时仅显示搜索框」即可使用紧凑模式。",
+  faintBorder: "边框对比较低",
+  simple: "简约黑",
+  graphite: "石墨",
   launcherTab: "搜索界面",
   settingsTab: "设置界面",
   selectedSkin: "当前选择的皮肤",
@@ -20,6 +25,11 @@ export const appearanceRedesign = {
   exactValue: "{label}精确数值",
   legalRange: "请输入 {min}–{max} 之间的整数。",
   comfortWarning: "超出常用范围 {min}–{max}，请检查预览。",
-  invalidValues: "请先修正标红的数值。",
+  invalidValues: "请先修正标红的输入项。",
+  invalidColor: "请使用 #RRGGBB 格式",
+  requiredName: "请输入皮肤名称。",
+  undoSkin: "撤销修改",
+  deleteTitle: "删除皮肤？",
+  deleteMessage: "将删除“{name}”和它的全部修改。",
   close: "关闭",
 } as const;

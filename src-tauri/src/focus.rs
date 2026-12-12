@@ -14,6 +14,20 @@ use objc2::{define_class, msg_send, ClassType};
 use objc2_app_kit::{NSPanel, NSWindowCollectionBehavior, NSWindowStyleMask};
 use tauri::{Emitter, Runtime, WebviewWindow};
 
+/// WebView2 can own keyboard focus in a child HWND while the settings
+/// window is still foreground. Check that exact top-level window.
+#[cfg(target_os = "windows")]
+pub fn settings_active(window: &WebviewWindow) -> tauri::Result<bool> {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let foreground = unsafe { GetForegroundWindow() };
+    Ok(!foreground.0.is_null() && foreground.0 == window.hwnd()?.0)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn settings_active(window: &WebviewWindow) -> tauri::Result<bool> {
+    window.is_focused()
+}
+
 #[cfg(target_os = "macos")]
 struct SuoLauncherPanelIvars;
 
