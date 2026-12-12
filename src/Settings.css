@@ -19,7 +19,7 @@
   border-radius: var(--settings-radius);
   color: var(--settings-primary-text);
   background: color-mix(in srgb, var(--settings-window-bg) var(--settings-opacity), transparent);
-  box-shadow: 0 22px 54px rgba(0, 0, 0, var(--settings-shadow-opacity));
+  --frame-shadow: var(--settings-shadow-opacity);
   backdrop-filter: blur(var(--settings-blur));
   font-size: var(--settings-font-size);
   isolation: isolate;

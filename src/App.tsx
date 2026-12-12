@@ -291,6 +291,8 @@ function Launcher() {
   const [input, setInput] = useState({ value: "" });
   const query = input.value;
   const [response, setResponse] = useState<SearchResponse>(initialResponse);
+  const [liveHotkey, setLiveHotkey] = useState<string>();
+  const hotkeyStatus = liveHotkey ?? response.hotkeyStatus;
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [message, setMessage] = useState("");
   const [composing, setComposing] = useState(false);
@@ -393,6 +395,7 @@ function Launcher() {
         applyConfig(view.config);
         if (view.configLoadWarning) setMessage(view.configLoadWarning);
       }).catch(error => { if (!disposed && !receivedUpdate) setMessage(String(error)); });
+    const hotkeyUpdated = listen<string>("hotkey-status-changed", ({ payload }) => setLiveHotkey(payload));
     const providersUpdated = listen("provider-config-updated", () => {
       // Provider edits invalidate the meaning of the current command. Clear it
       // instead of re-running a translation or immediate script as a side effect.
@@ -406,7 +409,7 @@ function Launcher() {
     });
     return () => {
       disposed = true;
-      for (const off of [updated, providersUpdated, applicationCatalogUpdated]) {
+      for (const off of [updated, hotkeyUpdated, providersUpdated, applicationCatalogUpdated]) {
         void off.then(unlisten => unlisten(), () => undefined);
       }
     };
@@ -678,9 +681,9 @@ function Launcher() {
                 <span><kbd>↵</kbd>{zhCN.open}</span>
                 <span><kbd>Shift ↵</kbd>{zhCN.keepOpen}</span>
               </div>
-              <div className={response.hotkeyStatus.includes("失败") ? "hotkey failed" : "hotkey"}>
+              <div className={hotkeyStatus.includes("失败") ? "hotkey failed" : "hotkey"}>
                 <span className="status-dot" />
-                {response.hotkeyStatus}
+                {hotkeyStatus}
               </div>
             </footer>
 

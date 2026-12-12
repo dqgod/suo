@@ -1,7 +1,13 @@
-use std::sync::Mutex;
+use std::{
+    sync::{mpsc, Arc, Mutex},
+    thread,
+    time::Duration,
+};
 
 use tauri::{AppHandle, Manager};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut};
+
+use crate::{config::ConfigState, launcher::LauncherState};
 
 #[derive(Default)]
 struct HotkeyRecordingState {
@@ -18,6 +24,18 @@ pub enum ShortcutDispatch {
 }
 
 impl HotkeyRecordingState {
+    // A temporary recording guard is not a permanent launcher registration.
+    fn ensure(&self, owned: bool, register: impl FnOnce() -> bool) -> Option<bool> {
+        if self.recording {
+            return None;
+        }
+        #[cfg(target_os = "windows")]
+        if self.temporary_alt_space_guard {
+            return None;
+        }
+        Some(owned || register())
+    }
+
     #[cfg(target_os = "windows")]
     fn begin(&mut self, already_owned: bool, acquire: impl FnOnce() -> bool) -> bool {
         self.recording = true;
@@ -85,15 +103,53 @@ fn registration_error(shortcut: Shortcut) -> String {
     )
 }
 
-pub fn register_initial(app: &AppHandle, value: &str) -> String {
-    parse_shortcut(value)
-        .and_then(|shortcut| {
-            app.global_shortcut()
-                .register(shortcut)
-                .map(|_| format!("{} 已就绪", display_shortcut(shortcut)))
-                .map_err(|_| registration_error(shortcut))
-        })
-        .unwrap_or_else(|error| error)
+pub fn start(app: &AppHandle) {
+    if app.state::<Arc<ConfigState>>().refresh_hotkey(app) {
+        return;
+    }
+
+    // Wait off the UI thread. Queue only one check at a time, even across sleep.
+    let app = app.clone();
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_secs(2));
+        let (send, receive) = mpsc::channel();
+        let handle = app.clone();
+        let scheduled = app.run_on_main_thread(move || {
+            let ready = handle.state::<Arc<ConfigState>>().refresh_hotkey(&handle);
+            let _ = send.send(ready);
+        });
+        if scheduled.is_err() || receive.recv() != Ok(false) {
+            break;
+        }
+    });
+}
+
+pub fn ensure_registered(app: &AppHandle, value: &str) -> bool {
+    let launcher = app.state::<Arc<LauncherState>>();
+    let shortcut = match parse_shortcut(value) {
+        Ok(shortcut) => shortcut,
+        Err(error) => {
+            launcher.set_hotkey_status(app, error);
+            return true; // Invalid syntax cannot recover by retrying.
+        }
+    };
+    let Ok(recorder) = HOTKEY_RECORDING.try_lock() else {
+        return false;
+    };
+    let shortcuts = app.global_shortcut();
+    let Some(ready) = recorder.ensure(shortcuts.is_registered(shortcut), || {
+        shortcuts.register(shortcut).is_ok()
+    }) else {
+        return false;
+    };
+    drop(recorder);
+    let status = if ready {
+        "已就绪"
+    } else {
+        "注册失败，正在自动重试"
+    };
+    launcher.set_hotkey_status(app, format!("{} {status}", display_shortcut(shortcut)));
+    ready
 }
 
 pub fn dispatch_shortcut(shortcut: &Shortcut) -> ShortcutDispatch {
@@ -206,10 +262,6 @@ impl RegisteredShortcutChange {
     }
 }
 
-pub fn shortcut_label(value: &str) -> Result<String, String> {
-    parse_shortcut(value).map(display_shortcut)
-}
-
 fn parse_shortcut(value: &str) -> Result<Shortcut, String> {
     let value = value.trim();
     let shortcut = value
@@ -262,13 +314,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retry_recovers_after_release_without_registering_twice() {
+        let mut state = HotkeyRecordingState::default();
+        assert_eq!(state.ensure(false, || false), Some(false));
+        state.recording = true;
+        assert_eq!(state.ensure(false, || panic!("recording")), None);
+        state.recording = false;
+        assert_eq!(state.ensure(false, || true), Some(true));
+        assert_eq!(state.ensure(true, || panic!("already owned")), Some(true));
+    }
+
+    #[test]
     fn normalizes_and_labels_supported_shortcuts() {
         assert_eq!(
             normalize_shortcut("Ctrl + Shift + K").unwrap(),
             "shift+control+KeyK"
         );
         assert_eq!(
-            shortcut_label("Ctrl + Shift + K").unwrap(),
+            display_shortcut(parse_shortcut("Ctrl + Shift + K").unwrap()),
             "Ctrl + Shift + K"
         );
     }
@@ -322,6 +385,7 @@ mod tests {
         );
         assert!(state.begin(false, || true));
         state.recording = false;
+        assert_eq!(state.ensure(true, || unreachable!()), None);
         assert_eq!(state.dispatch(&alt_space()), ShortcutDispatch::Ignore);
     }
 

@@ -949,6 +949,14 @@ impl ConfigState {
             .unwrap_or_default()
     }
 
+    pub fn refresh_hotkey(&self, app: &AppHandle) -> bool {
+        // Never re-register an old shortcut midway through a save or rollback.
+        let Ok(_guard) = self.save_lock.try_lock() else {
+            return false;
+        };
+        hotkey::ensure_registered(app, &self.snapshot().launcher.global_hotkey)
+    }
+
     #[cfg(test)]
     fn replace(&self, config: AppConfig) -> Result<(Arc<AppConfig>, Arc<AppConfig>), String> {
         self.replace_with_side_effects(config, |_, _| Ok::<_, String>(|| Ok::<(), String>(())))
@@ -2638,15 +2646,10 @@ pub fn save_app_config(
         let changes = AppliedConfigIntegrations::apply(&app, previous, next)?;
         Ok(move || changes.rollback(&rollback_app))
     })?;
-    let shortcut_changed = previous.launcher.global_hotkey != config.launcher.global_hotkey;
+    state.refresh_hotkey(&app);
     let providers_changed = provider_settings_changed(&previous, &config);
     dock::preference_changed(&app, config.launcher.show_dock_icon)?;
     launcher.set_close_on_blur(config.launcher.close_on_blur);
-    if shortcut_changed {
-        let label = hotkey::shortcut_label(&config.launcher.global_hotkey)
-            .unwrap_or_else(|_| config.launcher.global_hotkey.clone());
-        launcher.set_hotkey_status(format!("{label} 已就绪"));
-    }
     if providers_changed {
         launcher.invalidate_provider_results();
     }

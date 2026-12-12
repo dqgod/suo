@@ -103,9 +103,7 @@ pub fn run() {
             #[cfg(not(target_os = "macos"))]
             LauncherState::start_file_index(state.clone());
 
-            let hotkey_status =
-                hotkey::register_initial(app.handle(), &initial_config.launcher.global_hotkey);
-            state.set_hotkey_status(hotkey_status);
+            hotkey::start(app.handle());
 
             if let Some(window) = app.get_webview_window("main") {
                 let event_window = window.clone();

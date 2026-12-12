@@ -162,9 +162,13 @@ impl LauncherState {
         });
     }
 
-    pub fn set_hotkey_status(&self, value: String) {
+    pub fn set_hotkey_status(&self, app: &AppHandle, value: String) {
         if let Ok(mut status) = self.hotkey_status.write() {
+            if *status == value {
+                return;
+            }
             *status = value;
+            let _ = app.emit_to("main", "hotkey-status-changed", &*status);
         }
     }
 

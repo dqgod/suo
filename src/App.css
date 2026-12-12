@@ -51,9 +51,20 @@ button {
   border: var(--launcher-window-border-width) solid var(--launcher-window-border);
   border-radius: var(--launcher-window-radius);
   background: color-mix(in srgb, var(--launcher-window-bg) var(--launcher-window-opacity), transparent);
-  box-shadow: 0 22px 54px rgba(0, 0, 0, var(--launcher-window-shadow-opacity)), inset 0 1px 0 rgba(255, 255, 255, calc(var(--launcher-window-shadow-opacity) * 0.11));
+  --frame-shadow: var(--launcher-window-shadow-opacity);
   backdrop-filter: blur(var(--launcher-window-blur));
   isolation: isolate;
+}
+
+/* The webview ends at the frame. Paint depth inside its rounded clip. */
+:is(.launcher, .settings-stage, .appearance-launcher-preview, .appearance-settings-preview)::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  border-radius: inherit;
+  box-shadow: inset 0 -4px 16px rgb(0 0 0 / calc(var(--frame-shadow) * 0.35));
 }
 
 .launcher::before {
@@ -532,9 +543,7 @@ button {
 .launcher > footer { grid-row:4; }
 :root[data-launcher-show-provider-status="false"] .launcher > .provider-row,
 :root[data-launcher-show-footer-hints="false"] .launcher > footer { display:none; }
-:root[data-launcher-neutral-chrome="true"] .search-box,
-:root[data-launcher-search-border-enabled="false"] .search-box,
-:root[data-launcher-search-border-enabled="false"] .search-box:focus-within { box-shadow:none; }
+:root:is([data-launcher-neutral-chrome="true"], [data-launcher-search-border-enabled="false"]) .search-box { box-shadow: none; }
 
 /* On short expanded windows give the first result priority over auxiliary rows. */
 @media (max-height: 235px) {

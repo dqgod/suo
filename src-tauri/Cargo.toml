@@ -1,6 +1,6 @@
 [package]
 name = "suo"
-version = "0.1.5"
+version = "0.1.6"
 description = "A lightweight cross-platform launcher"
 authors = ["dqgod"]
 edition = "2021"
