@@ -38,8 +38,12 @@
   --launcher-search-border-width: 1px;
   --launcher-search-border-style: solid;
   --launcher-search-width: 720px;
+  --launcher-search-side-gap: 12px;
+  --launcher-search-left-padding: 18px;
+  --launcher-search-vertical-gap: 9px;
   --launcher-search-text: #f7f8ff;
   --launcher-search-font-size: 20px;
+  --launcher-search-row-min-height: 74px;
   --launcher-accent: #8a78ff;
   --launcher-result-bg: transparent;
   --launcher-result-primary: #f1f3ff;
@@ -114,14 +118,14 @@ button {
 .launcher {
   position: relative;
   display: grid;
-  grid-template-rows: 74px 42px minmax(0, 1fr) 44px;
+  grid-template-rows: minmax(var(--launcher-search-row-min-height), max-content) var(--launcher-provider-row-size, minmax(42px, max-content)) minmax(min(120px, 35vh), 1fr) var(--launcher-footer-row-size, minmax(44px, max-content));
   width: 100%;
   height: 100%;
-  overflow: hidden;
+  overflow: hidden auto;
   border: var(--launcher-window-border-width) solid var(--launcher-window-border);
   border-radius: var(--launcher-window-radius);
   background: color-mix(in srgb, var(--launcher-window-bg) var(--launcher-window-opacity), transparent);
-  box-shadow: 0 22px 54px rgba(0, 0, 0, var(--launcher-window-shadow-opacity)), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  box-shadow: 0 22px 54px rgba(0, 0, 0, var(--launcher-window-shadow-opacity)), inset 0 1px 0 rgba(255, 255, 255, calc(var(--launcher-window-shadow-opacity) * 0.11));
   backdrop-filter: blur(var(--launcher-window-blur));
   isolation: isolate;
 }
@@ -152,16 +156,17 @@ button {
 }
 
 .launcher.compact-empty {
-  grid-template-rows: 74px;
+  /* The native height includes the window border; fill its inner height. */
+  grid-template-rows: minmax(0, 1fr);
 }
 
 .search-box {
   display: flex;
   align-items: center;
   gap: 13px;
-  width: min(calc(100% - 24px), var(--launcher-search-width));
-  margin: 10px auto 8px;
-  padding: 0 18px;
+  width: min(calc(100% - var(--launcher-search-side-gap) - var(--launcher-search-side-gap)), var(--launcher-search-width));
+  margin: var(--launcher-search-vertical-gap) auto;
+  padding: 0 18px 0 var(--launcher-search-left-padding);
   border-width: var(--launcher-search-border-width);
   border-style: var(--launcher-search-border-style);
   border-color: var(--launcher-search-border);
@@ -171,7 +176,7 @@ button {
 }
 
 .search-box:focus-within {
-  border-color: var(--launcher-accent);
+  border-color: var(--launcher-search-border);
   box-shadow: inset 0 1px 12px rgba(0, 0, 0, 0.18), 0 0 0 3px color-mix(in srgb, var(--launcher-accent) 18%, transparent);
 }
 
@@ -186,14 +191,16 @@ button {
 
 .search-box input {
   width: 100%;
-  height: 100%;
+  min-height: 38px;
   min-width: 0;
+  padding: 4px 0;
   border: 0;
   outline: 0;
   color: var(--launcher-search-text);
   background: transparent;
   font-size: var(--launcher-search-font-size);
   font-weight: 460;
+  line-height: 1.15;
 }
 
 .search-box input::placeholder {
@@ -243,6 +250,7 @@ button {
   display: block;
   width: 34px;
   height: 34px;
+  color: var(--launcher-accent);
   pointer-events: none;
 }
 
@@ -360,6 +368,7 @@ button {
   place-items: center;
   width: var(--launcher-icon-size);
   height: var(--launcher-icon-size);
+  max-width: 100%;
   border-radius: min(9px, calc(var(--launcher-window-radius) * 0.55));
   color: #ecedff;
   background: linear-gradient(145deg, #7463eb, #5649c5);
@@ -381,7 +390,7 @@ button {
   object-fit: contain;
 }
 
-.path-result-icon { width: 21px; height: 21px; }
+.path-result-icon { width: 70%; height: 70%; }
 .result-icon.directory,
 .result-icon.folder { color: #f6c45f; background: color-mix(in srgb, #d99a2c 16%, var(--launcher-search-bg)); }
 .result-icon.file { color: color-mix(in srgb, var(--launcher-result-secondary) 88%, white); background: color-mix(in srgb, var(--launcher-search-bg) 90%, var(--launcher-window-bg)); }
@@ -455,6 +464,11 @@ button {
   font-size: 9px;
 }
 
+.result > kbd {
+  grid-column: 4;
+  grid-row: 1;
+}
+
 :root[data-launcher-show-source-badge="false"] .result-badge,
 :root[data-show-source-badge="false"] .result-badge {
   display: none;
@@ -499,12 +513,13 @@ kbd {
   font-size: 10px;
 }
 
-footer {
+.launcher > footer {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 14px;
-  padding: 0 16px;
+  padding: 8px 16px;
   border-top: 1px solid rgba(132, 145, 182, 0.12);
   color: #687590;
   font-size: 9px;
@@ -518,7 +533,26 @@ footer {
 }
 
 .key-help {
+  flex-wrap: wrap;
   gap: 12px;
+}
+
+@media (max-width: 620px) {
+  .launcher .result {
+    /* Keep icon and copy together; only shrink oversized icons to fit. */
+    grid-template-columns: minmax(0, min(var(--launcher-icon-size), 25%)) minmax(0, 1fr) auto 22px;
+    column-gap: 8px;
+  }
+
+  .launcher .result-icon {
+    width: min(var(--launcher-icon-size), 100%);
+    height: auto;
+    aspect-ratio: 1;
+  }
+
+  .launcher .result-badge {
+    margin-left: 0;
+  }
 }
 
 .key-help span {
@@ -584,7 +618,7 @@ body,
 }
 
 .search-box:focus-within {
-  border-color: var(--launcher-accent);
+  border-color: var(--launcher-search-border);
 }
 
 .search-box input {
@@ -594,13 +628,13 @@ body,
 .search-box svg,
 .provider-copy > span:last-child,
 .index-button,
-footer,
+.launcher > footer,
 .hotkey {
   color: var(--launcher-result-secondary);
 }
 
 .provider-row,
-footer {
+.launcher > footer {
   border-color: color-mix(in srgb, var(--launcher-window-border) 72%, transparent);
 }
 
@@ -620,4 +654,38 @@ kbd {
 .result.selected {
   border-color: color-mix(in srgb, var(--launcher-selected-primary) 34%, transparent);
   background: var(--launcher-selected-bg);
+}
+
+/* Neutral palettes retain native application artwork but remove coloured
+   decoration from Suo-owned result glyphs and status indicators. */
+:root[data-launcher-neutral-chrome="true"] .launcher .result-icon:not(.native-icon):not(.error) {
+  color:var(--launcher-result-primary);
+  background:var(--launcher-selected-bg);
+  box-shadow:none;
+}
+:root[data-launcher-neutral-chrome="true"] .launcher .status-dot {
+  background:var(--launcher-result-secondary);
+  box-shadow:none;
+}
+
+/* These are skin capabilities, shared by every built-in and custom skin. */
+:root[data-launcher-show-provider-status="false"] .launcher { --launcher-provider-row-size:0px; }
+:root[data-launcher-show-footer-hints="false"] .launcher { --launcher-footer-row-size:0px; }
+.launcher > .search-box { grid-row:1; }
+.launcher > .provider-row { grid-row:2; }
+.launcher > .results { grid-row:3; }
+.launcher > footer { grid-row:4; }
+:root[data-launcher-show-provider-status="false"] .launcher > .provider-row,
+:root[data-launcher-show-footer-hints="false"] .launcher > footer { display:none; }
+:root[data-launcher-search-border-enabled="false"] .search-box,
+:root[data-launcher-search-border-enabled="false"] .search-box:focus-within { box-shadow:none; }
+
+/* On short expanded windows give the first result priority over auxiliary rows. */
+@media (max-height: 235px) {
+  .launcher { --launcher-footer-row-size: 0px; }
+  .launcher > footer { display: none; }
+}
+@media (max-height: 195px) {
+  .launcher { --launcher-provider-row-size: 0px; }
+  .launcher > .provider-row { display: none; }
 }
