@@ -1,6 +1,12 @@
 # Windows current release handoff
 
-## 当前：`dev` 0.1.4 / 配置 v20
+## 0.1.4 / 配置 v21
+
+`807d54a` 在 Windows x64 上通过前端构建、100 个 Edge 界面用例、145 个常规 Rust 用例及 2 个独立运行的本机应用目录和图标用例。Rust 格式和 all-targets 检查通过。正式标识的 `pnpm tauri build --no-bundle` 已通过。本次未生成安装包，旧安装包不含 v21 改动。
+
+独立 QA 实例验证了 Alt+Space 已占用时录制并保存 Ctrl+Shift+F9、实际唤起 720 × 74 px 简约黑、输入框焦点、算式 11+1 和 Esc 隐藏。该实测覆盖快捷键及启动器流程，后续编辑器和共享快照调整由自动化测试覆盖。多屏混合 DPI、安装升级和 macOS 原生验证仍待执行。
+
+## 历史：`dev` 0.1.4 / 配置 v20
 
 本轮设置改版、两类极简黑、数值范围与 v18→v20 迁移见 [`SETTINGS_REDESIGN.md`](SETTINGS_REDESIGN.md)。Windows x64 工具链为 VS 2022 Build Tools / Rust 1.98.1 MSVC；Build Tools 位于 `D:\Software\SuoBuildTools`。必须从 Developer PowerShell 运行原生命令并确认 MSVC `link.exe` 优先。
 
